@@ -772,26 +772,73 @@ def fit_exchange(turns: list[dict], fits: Callable[[list[dict]], bool]) -> list[
         if fits(noted):
             trace("context_fitted", part="noted")
             return noted
-        # Not even that: keep the longest run of evidence calls whose notes fit, and name the reads
-        # dropped with the rest, so that the reviewer can repeat them.
+        # Not even that: keep the longest run of evidence calls that fits, showing their pages if
+        # it can and notes if not, and name every read dropped with the rest, to be repeated.
         if len(answers) == len(calls):
             evidence = [k for k, i in enumerate(answers) if names.get(i) in EVIDENCE_TOOLS]
-            for count in range(len(evidence), 0, -1):
-                kept, dropped = evidence[:count], len(answers) - count
-                named = [f'{calls[k]["function"]["name"]} {calls[k]["function"]["arguments"]}' for k in evidence[count:]]
-                note = ""
-                if dropped:
-                    note = f"; {dropped} other calls in this turn were dropped for room, call them again separately"
-                    if named:
-                        note += " (" + ", ".join(named[:10]) + (f" and {len(named) - 10} more" if len(named) > 10 else "") + ")"
-                bare = [dict(speaker, tool_calls=[speaker["tool_calls"][k] for k in kept])] + [
-                    dict(rest[answers[k]], content=shorten_result(rest[answers[k]]["content"], names[answers[k]], 0)
-                         + (note if n == 0 else ""))
+
+            def kept_turn(kept: list[int], bound: int) -> list[dict]:
+                note = dropped_note(calls, [k for k in range(len(calls)) if k not in kept])
+                return [dict(speaker, tool_calls=[speaker["tool_calls"][k] for k in kept])] + [
+                    dict(rest[answers[k]], content=with_note(
+                        shorten_result(rest[answers[k]]["content"], names[answers[k]], bound), note if n == 0 else ""))
                     for n, k in enumerate(kept)]
-                if fits(bare):
-                    trace("context_fitted", part="evidence only", dropped=dropped)
-                    return bare
+
+            for count in range(len(evidence), 0, -1):          # pages first
+                kept = evidence[:count]
+                low, high = 0, max(len(rest[answers[k]]["content"].encode("utf-8")) for k in kept) + 1
+                while high - low > 1:
+                    middle = (low + high) // 2
+                    if fits(kept_turn(kept, middle)):
+                        low = middle
+                    else:
+                        high = middle
+                turn = kept_turn(kept, low)
+                if fits(turn) and not any(str(m["content"]).startswith(NO_ROOM) for m in turn[1:]):
+                    trace("context_fitted", part="evidence only", kept=count, dropped=len(answers) - count)
+                    return turn
+            for count in range(len(evidence), 0, -1):          # then notes
+                turn = kept_turn(evidence[:count], 0)
+                if fits(turn):
+                    trace("context_fitted", part="evidence notes", kept=count, dropped=len(answers) - count)
+                    return turn
     return None
+
+
+def dropped_note(calls: list[dict], dropped: list[int]) -> str:
+    """Name the calls a reviewer turn lost for room: every evidence read by index and offset."""
+    if not dropped:
+        return ""
+    reads, lists = [], []
+    for k in dropped:
+        try:
+            args = json.loads(calls[k]["function"]["arguments"])
+        except ValueError:
+            args = {}
+        args = args if isinstance(args, dict) else {}
+        if calls[k]["function"]["name"] == "read_evidence":
+            reads.append(f'{args.get("index")}:{args.get("offset")}')
+        elif calls[k]["function"]["name"] == "list_evidence":
+            lists.append(str(args.get("offset")))
+    note = f"{len(dropped)} calls in this turn were dropped for room; call them again separately"
+    if reads:
+        note += f"; read_evidence at index:offset {', '.join(reads)}"
+    if lists:
+        note += f"; list_evidence at offset {', '.join(lists)}"
+    return note
+
+
+def with_note(content: str, note: str) -> str:
+    """A result with the harness's note added: as a field of a JSON page, after any other text."""
+    if not note:
+        return content
+    try:
+        page = json.loads(content)
+    except ValueError:
+        page = None
+    if isinstance(page, dict):
+        return json_text(dict(page, dropped=note))
+    return f"{content}; {note}"
 
 
 def quieter(head: dict, limit: int = 200) -> dict:
@@ -1056,6 +1103,12 @@ def json_text(value) -> str:
                   json.dumps(value, ensure_ascii=False))
 
 
+def shared_turn() -> bool:
+    """Did other calls share this reviewer turn, so that a read alone might fit?"""
+    reads, words, others = EVIDENCE_TURN.get()
+    return reads > 1 or bool(others) or words > TURN_WORDS
+
+
 def page_fits(text: str, tool_name: str) -> bool:
     """Within the tool's limit and, during a review, within this read's share of the room the
     reviewer's turn has for evidence, counted as the escaped bytes the request carries."""
@@ -1098,17 +1151,21 @@ def list_evidence(offset: int) -> str:
     time_left(120)
     items = []
     for index in range(offset, min(offset + 20, len(evidence))):
-        item = evidence_entry(index, evidence[index], 120)
-        item.pop("result")
-        page = {"total_records": len(evidence), "items": items + [item],
-                "next_offset": index + 1 if index + 1 < len(evidence) else None}
-        if not page_fits(json_text(page), "list_evidence"):
+        for width in ((120,) if items else (120, 40, 0)):   # the first entry may be listed narrower
+            item = evidence_entry(index, evidence[index], width)
+            item.pop("result")
+            page = {"total_records": len(evidence), "items": items + [item],
+                    "next_offset": index + 1 if index + 1 < len(evidence) else None}
+            if page_fits(json_text(page), "list_evidence"):
+                break
+        else:
             break
         items.append(item)
     if not items and offset < len(evidence):
-        if EVIDENCE_PAGE.get() is not None:
+        if EVIDENCE_PAGE.get() is not None and shared_turn():
             return f"{NO_ROOM} for the evidence index at offset {offset}; list it again with fewer calls beside it"
-        return "ERROR: evidence page limit is too small for an index entry"
+        return (f"ERROR: evidence index entry {offset} does not fit a page; "
+                f"read the record itself with read_evidence({offset}, 0)")
     return json_text({"total_records": len(evidence), "items": items,
                       "next_offset": offset + len(items) if offset + len(items) < len(evidence) else None})
 
@@ -1144,7 +1201,7 @@ def read_evidence(index: int, offset: int) -> str:
         else:
             too_long = middle
     if not fits:
-        if EVIDENCE_PAGE.get() is not None:
+        if EVIDENCE_PAGE.get() is not None and shared_turn():
             return f"{NO_ROOM} for evidence record {index} at offset {offset}; read it again with fewer calls beside it"
         return "ERROR: evidence page limit is too small for a record page"
     return page(offset + fits)
