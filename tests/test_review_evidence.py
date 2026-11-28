@@ -125,6 +125,45 @@ class ReviewEvidenceTests(unittest.TestCase):
                 self.assertTrue(all(messages[-1]["role"] == "tool" for messages, _ in requests[1:]),
                                 "a page was folded into a summary before the reviewer saw it")
 
+    def test_one_long_record_is_read_well_within_the_reviewer_step_limit(self):
+        self.budget.observations = [{"agent": "main", "tool": "load_skill", "arguments": '{"name":"arithmetic"}',
+                                     "result": "Use demo__add for every sum. " * 700}]
+        for effort in ("xhigh", "max"):
+            with self.subTest(effort=effort):
+                requests, summaries = [], []
+                with patch.object(self.h, "call_model", side_effect=self.paging_reviewer(requests, summaries)):
+                    verdict = self.h.review("T" * 1000, "A" * 2000, effort)
+                self.assertEqual(verdict, "PASS")
+                self.assertLess(len(requests), 20)             # one read per turn gets the whole room
+
+    def test_summary_keeps_as_much_as_fits_beside_the_newest_exchange(self):
+        turns = [{"role": "assistant", "content": None, "reasoning": "weighing it " * 700, "tool_calls": [
+                     {"id": "c0", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}]},
+                 {"role": "tool", "tool_call_id": "c0", "content": "result " + "x" * 3000}]
+        earlier = "EARLIER: the build passed on the second try. " * 110
+        with patch.object(self.h, "CONTEXT_WINDOW", 16384), patch.object(
+                self.h, "call_model", side_effect=AssertionError("the newest results must not be folded")):
+            messages, kept, summary = self.h.prepare_context("system", "task", earlier, turns, "", [], 2048, 100000)
+        limit = 16384 - 2048 - 4096
+        self.assertEqual(messages[-1]["content"], turns[-1]["content"])
+        self.assertGreater(len(summary.encode("utf-8")), self.h.SUMMARY_FLOOR + 500)   # more than the floor fits
+        longer = self.h.clip_bytes(earlier, len(summary.encode("utf-8")) + 64)
+        self.assertGreater(self.h.prompt_size(self.h.build_messages("system", "task", longer, kept, ""), []), limit)
+        self.assertLessEqual(self.h.prompt_size(messages, []), limit)
+
+    def test_newest_results_are_kept_even_when_no_summary_fits_beside_them(self):
+        calls = [{"id": f"c{n}", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}
+                 for n in range(3)]
+        turns = [{"role": "assistant", "content": None, "tool_calls": calls}]
+        turns += [{"role": "tool", "tool_call_id": f"c{n}", "content": f"result {n} " + "x" * 5990}
+                  for n in range(3)]
+        with patch.object(self.h, "CONTEXT_WINDOW", 16384), patch.object(self.h, "SUMMARY_FLOOR", 10 ** 6), \
+                patch.object(self.h, "call_model", side_effect=AssertionError("the newest results must not be folded")):
+            messages, kept, summary = self.h.prepare_context(
+                "system", "task", "EARLIER: " + "z" * 20000, turns, "", [], 2048, 100000)
+        self.assertEqual([m["tool_call_id"] for m in messages if m["role"] == "tool"], ["c0", "c1", "c2"])
+        self.assertLessEqual(self.h.prompt_size(messages, []), 16384 - 2048 - 4096)
+
     def test_review_that_cannot_fit_fails_instead_of_aborting_the_run(self):
         with patch.object(self.h, "call_model", side_effect=AssertionError("must not be called")):
             verdict = self.h.review("T" * 20000, "answer", "max")
@@ -184,14 +223,14 @@ class ReviewEvidenceTests(unittest.TestCase):
     def test_three_parallel_pages_fit_beside_the_summary_of_earlier_pages(self):
         rows = [{"agent": "worker", "tool": "read_file", "arguments": json.dumps({"path": f"f{n}.txt"}),
                  "result": f"record {n} " + "x" * 5900} for n in range(9)]
-        for effort in ("xhigh", "max"):
-            with self.subTest(effort=effort):
+        for effort, text in [(e, t) for e in ("xhigh", "max") for t in ("pages already read. ", "\u5df2\u8bfb\u9875\u9762\u3002")]:
+            with self.subTest(effort=effort, summary=text):
                 self.budget.observations = [dict(row) for row in rows]
                 requests, state = [], {"next": 0}
 
-                def model(messages, tools, max_tokens=4096, extras=None):
+                def model(messages, tools, max_tokens=4096, extras=None, text=text):
                     if messages[0]["content"].startswith("Summarise this agent transcript"):
-                        return self.h.Reply("SUMMARY: " + "pages already read. " * 100, [])
+                        return self.h.Reply("SUMMARY: " + text * 100, [])
                     requests.append(messages)
                     if state["next"] >= len(rows):
                         return self.h.Reply("PASS", [])
@@ -266,6 +305,9 @@ class ReviewEvidenceTests(unittest.TestCase):
         self.assertGreaterEqual(len(summary.encode("utf-8")), 1400)
         self.assertIn("EARLIER: pytest skipped test_unicode.", messages[1]["content"])
         self.assertEqual(len([m for m in messages if m["role"] == "tool"]), 5)
+        longer = self.h.clip_bytes(earlier, len(summary.encode("utf-8")) + 64)   # the summary kept is the longest that fits
+        self.assertGreater(self.h.prompt_size(self.h.build_messages("system", "task", longer, kept, ""), []),
+                           16384 - 2048 - 4096)
         self.assertLessEqual(self.h.prompt_size(messages, []), 16384 - 2048 - 4096)
 
     def test_a_turn_with_many_parallel_results_is_kept_whole_when_it_fits(self):

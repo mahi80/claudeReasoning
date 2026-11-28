@@ -44,7 +44,7 @@ THINKING_SCOPE = os.environ.get("LLM_THINKING_SCOPE", "step")      # step | task
 KEEP_REASONING = os.environ.get("LLM_KEEP_REASONING", "0") == "1"
 MAX_TOOL_CHARS = 6000   # tool output handed back to the model
 KEEP_RECENT = 8         # messages kept word for word when compacting
-SUMMARY_FLOOR = 1500    # bytes of the summary of earlier work kept when the newest exchange is shortened
+SUMMARY_FLOOR = 1500    # request bytes of earlier work's summary kept when the newest exchange is shortened
 MCP_CONFIG = os.environ.get("AGENT_MCP_CONFIG", "")
 RUN_MAX_SECONDS = float(os.environ.get("AGENT_MAX_SECONDS", "900"))
 RUN_MAX_TOKENS = int(os.environ.get("AGENT_MAX_TOTAL_TOKENS", "100000"))
@@ -102,7 +102,8 @@ GUIDANCE = {   # the behavioural half of a level: one line added to every system
 BUDGET = contextvars.ContextVar("budget", default=None)
 TOOL_SCOPE = contextvars.ContextVar("tool_scope", default=())
 REVIEW_EVIDENCE = contextvars.ContextVar("review_evidence", default=None)
-EVIDENCE_PAGE = contextvars.ContextVar("evidence_page", default=None)   # request bytes per page
+EVIDENCE_PAGE = contextvars.ContextVar("evidence_page", default=None)   # request bytes per reviewer turn
+EVIDENCE_SHARE = contextvars.ContextVar("evidence_share", default=1)     # tool calls sharing that turn
 
 
 class BudgetExceeded(RuntimeError):
@@ -639,6 +640,21 @@ def last_exchange(turns: list[dict]) -> int:
     return 0
 
 
+def summary_floor(summary: str) -> str:
+    """The start and end of the summary, as much of it as costs at most SUMMARY_FLOOR request
+    bytes once escaped: what is kept of earlier work when the newest exchange needs the room."""
+    if len(json.dumps(summary)) - 2 <= SUMMARY_FLOOR:
+        return summary
+    low, high = 0, len(summary.encode("utf-8"))
+    while high - low > 1:
+        middle = (low + high) // 2
+        if len(json.dumps(clip_bytes(summary, middle))) - 2 <= SUMMARY_FLOOR:
+            low = middle
+        else:
+            high = middle
+    return clip_bytes(summary, low)
+
+
 def fit_exchange(turns: list[dict], fits: Callable[[list[dict]], bool]) -> list[dict] | None:
     """The newest exchange (turns[0] is its assistant turn) shortened to fit instead of folded
     into a summary before the model has seen its results: first the reasoning kept with its
@@ -695,10 +711,10 @@ def prepare_context(system: str, task: str, summary: str, turns: list[dict], pla
                 return messages, turns, summary
         else:
             newest = last_exchange(turns)
-            fitted, kept = None, clip_bytes(summary, SUMMARY_FLOOR)
+            fitted, kept = None, summary_floor(summary)
             if 0 < newest == len(turns):
                 # Only the newest exchange is left: keep the tool results the model has not seen
-                # and at least the start of the summary of earlier work. Shorten the summary, and
+                # and at least the start and end of the summary of earlier work. Shorten the summary, and
                 # if need be the reasoning kept with the calls and then the results themselves,
                 # rather than fold them into the summary unseen.
                 fitted = fit_exchange(turns, lambda t: size(kept, t) <= limit)
@@ -909,12 +925,15 @@ def json_text(value) -> str:
 
 
 def page_fits(text: str, tool_name: str) -> bool:
-    """Within the tool's limit and, during a review, within the room the reviewer's next
-    request has for it, counted as the escaped bytes the request will carry."""
+    """Within the tool's limit and, during a review, within this call's share of the room the
+    reviewer's turn has for its tool results, counted as the escaped bytes the request carries."""
     if len(text.encode("utf-8")) > min(MAX_TOOL_CHARS, REGISTRY[tool_name].max_chars):
         return False
     room = EVIDENCE_PAGE.get()
-    return room is None or len(json.dumps(text)) <= room
+    if room is None:
+        return True
+    share = EVIDENCE_SHARE.get()
+    return len(json.dumps(text)) <= (room - page_overhead(share)) // share
 
 
 @tool("list_evidence", "Index retained runtime tool observations for this independent review. "
@@ -1062,10 +1081,11 @@ def review(task: str, answer: str, effort: str) -> str:
         return (f"Task given to the agent:\n{task}\n\nAnswer it produced:\n{answer}"
                 f"\n\n[Runtime-observed tool activity]\n{activity}")
 
-    # Fit the brief and the evidence pages to the room this reviewer really has: its request
-    # limit at this effort, minus its fixed prompt. The brief takes at most half of that room and
-    # three pages, with their calls and message envelopes, fit in the rest beside the start of
-    # the summary of pages already read; compaction keeps the newest pages when more accumulate.
+    # Fit the brief and the evidence reads to the room this reviewer really has: its request
+    # limit at this effort, minus its fixed prompt, its own words and the start and end of the
+    # summary of pages already read. The brief takes at most half of that room. The rest is
+    # shared by each turn's tool results, calls and message envelopes included: one read gets
+    # all of it and three parallel reads a third each.
     level = EFFORTS[effort]
     limit = CONTEXT_WINDOW - budgets(level)[0] - 4096
     system, schemas = f"{REVIEWER_SYSTEM}\n\n{GUIDANCE[level.name]}", [REGISTRY[n] for n in tools if n in REGISTRY]
@@ -1074,14 +1094,14 @@ def review(task: str, answer: str, effort: str) -> str:
         return prompt_size(build_messages(system, brief(activity), "", []), schemas)
 
     base = pinned("")
-    room = limit - base - 512 - page_overhead(3) - SUMMARY_FLOOR   # own words, three reads, the summary
+    room = limit - base - 512 - SUMMARY_FLOOR       # its own words, the summary of pages read
     allowance = max(0, min(MAX_TOOL_CHARS, room // 2))
     activity = evidence_brief(evidence, allowance)
     while allowance and pinned(activity) - base > room // 2:
         allowance = allowance * 4 // 5
         activity = evidence_brief(evidence, allowance)
-    page = max(512, min(MAX_TOOL_CHARS, (room - (pinned(activity) - base)) // 3))
-    evidence_token, page_token = REVIEW_EVIDENCE.set(evidence), EVIDENCE_PAGE.set(page)
+    turn_room = max(512 + page_overhead(1), room - (pinned(activity) - base))
+    evidence_token, page_token = REVIEW_EVIDENCE.set(evidence), EVIDENCE_PAGE.set(turn_room)
     try:
         return run_agent(brief(activity), REVIEWER_SYSTEM, tools, label="reviewer", effort=effort)
     except ValueError as err:
@@ -1211,14 +1231,18 @@ def _run_agent(task: str, system: str, tool_names: list[str], label: str,
             turn["reasoning"] = reply.thought         # thoughts stay between tool calls
         turns.append(turn)
         run = lambda c: execute(c, allowed, seen)
-        if len(calls) > 1 and all(c["name"] in allowed and allowed[c["name"]].parallel
-                                  for c in calls):
-            with ThreadPoolExecutor(max_workers=4) as pool:   # e.g. several subagents
-                jobs = [pool.submit(contextvars.copy_context().run, run, c)
-                        for c in calls]
-                results = [job.result() for job in jobs]
-        else:
-            results = [run(c) for c in calls]         # order may matter: one by one
+        share = EVIDENCE_SHARE.set(max(1, sum(c["name"] != "think" for c in calls)))
+        try:                                          # a reviewer's reads split its turn's room
+            if len(calls) > 1 and all(c["name"] in allowed and allowed[c["name"]].parallel
+                                      for c in calls):
+                with ThreadPoolExecutor(max_workers=4) as pool:   # e.g. several subagents
+                    jobs = [pool.submit(contextvars.copy_context().run, run, c)
+                            for c in calls]
+                    results = [job.result() for job in jobs]
+            else:
+                results = [run(c) for c in calls]     # order may matter: one by one
+        finally:
+            EVIDENCE_SHARE.reset(share)
         for c, result in zip(calls, results):
             if label != "reviewer" and c["name"] != "think":
                 budget = BUDGET.get()
