@@ -103,7 +103,8 @@ BUDGET = contextvars.ContextVar("budget", default=None)
 TOOL_SCOPE = contextvars.ContextVar("tool_scope", default=())
 REVIEW_EVIDENCE = contextvars.ContextVar("review_evidence", default=None)
 EVIDENCE_PAGE = contextvars.ContextVar("evidence_page", default=None)   # (three reads' pages, a third)
-EVIDENCE_TURN = contextvars.ContextVar("evidence_turn", default=(1, 0))  # (calls sharing a turn, its own words)
+EVIDENCE_TURN = contextvars.ContextVar("evidence_turn", default=(1, 0))  # (reads in a turn, bytes of the rest)
+NO_ROOM = "ERROR: no room was left in this turn"
 EVIDENCE_TOOLS = ("list_evidence", "read_evidence")
 TURN_WORDS = 512        # request bytes of a reviewer turn's own words before its pages give way
 
@@ -672,7 +673,8 @@ def summary_floor(summary: str) -> str:
 def shorten_result(content: str, tool: str | None, bound: int) -> str:
     """A tool result cut to at most `bound` bytes. An evidence or index page loses its end, not its
     middle, and its next_offset points at the first part no longer shown, so paging on still reads
-    everything; any other result keeps its start and end around a marker."""
+    everything; when not one character or entry fits, it says so, to be read again. Any other
+    result keeps its start and end around a marker."""
     if len(content.encode("utf-8")) <= bound:
         return content
     try:
@@ -685,6 +687,7 @@ def shorten_result(content: str, tool: str | None, bound: int) -> str:
 
         def shown(n: int) -> str:
             return json_text(dict(page, content=page["content"][:n], next_offset=page["offset"] + n))
+        retry = f"{NO_ROOM} for evidence record {page.get('index')} at offset {page['offset']}; read it again"
     elif (tool == "list_evidence" and isinstance(page, dict) and isinstance(page.get("items"), list)
             and page["items"] and isinstance(page["items"][0], dict)
             and type(page["items"][0].get("index")) is int):
@@ -692,24 +695,24 @@ def shorten_result(content: str, tool: str | None, bound: int) -> str:
 
         def shown(n: int) -> str:
             return json_text(dict(page, items=page["items"][:n], next_offset=first + n))
+        retry = f"{NO_ROOM} for the evidence index at offset {first}; list it again"
     else:
         return clip_bytes(content, bound)
-    if len(shown(0).encode("utf-8")) > bound:
-        return clip_bytes(content, bound)
-    low, high = 0, total                              # shown(low) fits; the whole page does not
+    low, high = 0, total                              # the longest prefix that fits the bound
     while high - low > 1:
         middle = (low + high) // 2
         if len(shown(middle).encode("utf-8")) <= bound:
             low = middle
         else:
             high = middle
-    return shown(low)
+    return shown(low) if low else retry               # an empty page would stall the cursor
 
 
 def fit_exchange(turns: list[dict], fits: Callable[[list[dict]], bool]) -> list[dict] | None:
     """The newest exchange (turns[0] is its assistant turn) shortened to fit instead of folded
     into a summary before the model has seen its results: first the reasoning kept with its
-    calls, then its tool results, each to the same bound and marked. None if that cannot fit."""
+    calls, then its tool results to a common bound (evidence pages losing their end, others
+    marked), then the turn's own text and think thoughts. None if even that cannot fit."""
     if fits(turns):
         return turns
     head, rest = dict(turns[0]), list(turns[1:])
@@ -720,23 +723,73 @@ def fit_exchange(turns: list[dict], fits: Callable[[list[dict]], bool]) -> list[
         trace("context_fitted", part="reasoning", chars=len(reasoning))
         return [dict(head, reasoning=reasoning) if reasoning else head] + rest
     results = [i for i, m in enumerate(rest) if m["role"] == "tool" and m.get("content")]
-    names = {c["id"]: c["function"]["name"] for c in head.get("tool_calls") or []}
+    calls = head.get("tool_calls") or []
+    answers = [i for i, m in enumerate(rest) if m["role"] == "tool"]
+    if len(answers) == len(calls):                    # results follow their calls, in order
+        names = {i: c["function"]["name"] for i, c in zip(answers, calls)}
+    else:
+        by_id = {c["id"]: c["function"]["name"] for c in calls}
+        names = {i: by_id.get(rest[i].get("tool_call_id")) for i in answers}
 
-    def cut(bound: int) -> list[dict]:
-        return [head] + [dict(m, content=shorten_result(m["content"], names.get(m.get("tool_call_id")), bound))
-                         if i in results else m for i, m in enumerate(rest)]
+    def cut(speaker: dict, bound: int) -> list[dict]:
+        # Evidence pages lose their end, so they may go below the floor other results keep.
+        return [speaker] + [dict(m, content=shorten_result(
+                    m["content"], names.get(i), bound if names.get(i) in EVIDENCE_TOOLS else max(bound, 200)))
+                if i in results else m for i, m in enumerate(rest)]
 
-    low, high = 0, max((len(rest[i]["content"].encode("utf-8")) for i in results), default=0)
-    while high - low > 1:                             # the largest bound at which every result fits
-        middle = (low + high) // 2
-        if fits(cut(middle)):
-            low = middle
-        else:
-            high = middle
-    if low < 200:                                     # too little would be left to show
-        return None
-    trace("context_fitted", part="results", bound=low)
-    return cut(low)
+    def shortened(speaker: dict) -> list[dict] | None:
+        if fits([speaker] + rest):                    # shorter words may be all it takes
+            return [speaker] + rest
+        low, high = 0, max((len(rest[i]["content"].encode("utf-8")) for i in results), default=0)
+        while high - low > 1:                         # the largest bound at which every result fits
+            middle = (low + high) // 2
+            if fits(cut(speaker, middle)):
+                low = middle
+            else:
+                high = middle
+        if not fits(cut(speaker, low)):
+            return None
+        trace("context_fitted", part="results", bound=low)
+        return cut(speaker, low)
+
+    # Shorten the results; if a page then had no room at all, shorten the turn's own words instead.
+    loud = shortened(head)
+    if loud is not None and not any(str(m.get("content", "")).startswith(NO_ROOM) for m in loud[1:]):
+        return loud
+    quiet = shortened(quieter(head))
+    if quiet is not None or loud is not None:
+        return quiet if quiet is not None else loud
+    if any(names.get(i) in EVIDENCE_TOOLS for i in answers):
+        # A reviewer turn with no room even for that keeps its calls and says which results had
+        # none, rather than fold pages it never saw. Other agents fold, since rerunning their
+        # tools could repeat side effects.
+        noted = [quieter(head)] + [
+            dict(m, content=shorten_result(m["content"], names[i], 0) if names.get(i) in EVIDENCE_TOOLS
+                 else f"{NO_ROOM} for this result; call it again with fewer calls beside it")
+            if i in results else m for i, m in enumerate(rest)]
+        if fits(noted):
+            trace("context_fitted", part="noted")
+            return noted
+    return None
+
+
+def quieter(head: dict, limit: int = 200) -> dict:
+    """The assistant turn with its own text and think thoughts cut to their start and end."""
+    calls = []
+    for c in head.get("tool_calls") or []:
+        if c["function"]["name"] == "think":
+            try:
+                thought = str(json.loads(c["function"]["arguments"]).get("thought", ""))
+            except (ValueError, AttributeError):
+                thought = str(c["function"]["arguments"])
+            c = dict(c, function=dict(c["function"], arguments=json.dumps({"thought": clip_bytes(thought, limit)})))
+        calls.append(c)
+    shorter = dict(head)
+    if isinstance(head.get("content"), str):
+        shorter["content"] = clip_bytes(head["content"], limit)
+    if head.get("tool_calls"):
+        shorter["tool_calls"] = calls
+    return shorter
 
 
 def prepare_context(system: str, task: str, summary: str, turns: list[dict], plan: str,
@@ -1290,22 +1343,35 @@ def _run_agent(task: str, system: str, tool_names: list[str], label: str,
             turn["reasoning"] = reply.thought         # thoughts stay between tool calls
         turns.append(turn)
         run = lambda c: execute(c, allowed, seen)
-        thinks = [c for c in calls if c["name"] == "think"]
-        own = prompt_size([{"role": "assistant", "content": text or None, "tool_calls": [
-            {"id": c["id"], "type": "function", "function": {"name": c["name"], "arguments": c["arguments"]}}
-            for c in thinks]}] + [{"role": "tool", "tool_call_id": c["id"], "content": "noted"} for c in thinks], [])
-        share = EVIDENCE_TURN.set((len(calls) - len(thinks), own))   # every other call takes a share
-        try:                                          # a reviewer's reads split its turn's room
-            if len(calls) > 1 and all(c["name"] in allowed and allowed[c["name"]].parallel
-                                      for c in calls):
-                with ThreadPoolExecutor(max_workers=4) as pool:   # e.g. several subagents
-                    jobs = [pool.submit(contextvars.copy_context().run, run, c)
-                            for c in calls]
-                    results = [job.result() for job in jobs]
-            else:
-                results = [run(c) for c in calls]     # order may matter: one by one
-        finally:
-            EVIDENCE_TURN.reset(share)
+        reads = [i for i, c in enumerate(calls) if c["name"] in EVIDENCE_TOOLS]
+        others = [i for i in range(len(calls)) if i not in reads]
+        results: list = [None] * len(calls)
+        for group in (others, reads):                 # a reviewer's reads run last, sized to what is left
+            if not group:
+                continue
+            token = None
+            if group is reads:
+                words = prompt_size([{"role": "assistant", "content": text or None, "tool_calls": [
+                    {"id": calls[i]["id"], "type": "function",
+                     "function": {"name": calls[i]["name"], "arguments": calls[i]["arguments"]}}
+                    for i in others]}] + [{"role": "tool", "tool_call_id": calls[i]["id"], "content": results[i]}
+                                          for i in others], [])
+                token = EVIDENCE_TURN.set((len(reads), words))
+            try:
+                batch = [calls[i] for i in group]
+                if len(batch) > 1 and all(c["name"] in allowed and allowed[c["name"]].parallel
+                                          for c in batch):
+                    with ThreadPoolExecutor(max_workers=4) as pool:   # e.g. several subagents
+                        jobs = [pool.submit(contextvars.copy_context().run, run, c)
+                                for c in batch]
+                        outcomes = [job.result() for job in jobs]
+                else:
+                    outcomes = [run(c) for c in batch]     # order may matter: one by one
+            finally:
+                if token is not None:
+                    EVIDENCE_TURN.reset(token)
+            for i, outcome in zip(group, outcomes):
+                results[i] = outcome
         for c, result in zip(calls, results):
             if label != "reviewer" and c["name"] != "think":
                 budget = BUDGET.get()
