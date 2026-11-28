@@ -142,7 +142,7 @@ class EvalOutcomeTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="eval-outcomes-")
         self.addCleanup(self.tmp.cleanup)
-        self.root = Path(self.tmp.name)
+        self.root = Path(self.tmp.name).resolve()   # Windows runners give 8.3 short temp paths
         self.enterContext(patch.object(self.e.h, "WORKSPACE", self.root / "eval-workspace"))
         self.enterContext(patch.object(self.e.h, "TRACE_FILE", self.root / "trace.jsonl"))
         self.agent = self.enterContext(patch.object(self.e.h, "run_agent", return_value="completed"))
