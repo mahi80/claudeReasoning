@@ -772,22 +772,25 @@ def fit_exchange(turns: list[dict], fits: Callable[[list[dict]], bool]) -> list[
         if fits(noted):
             trace("context_fitted", part="noted")
             return noted
-        # Not even that: keep only the evidence calls and their notes, and say what was dropped.
-        keep = [i for i in answers if names.get(i) in EVIDENCE_TOOLS]
-        kept_ids = {rest[i].get("tool_call_id") for i in keep}
+        # Not even that: keep the longest run of evidence calls whose notes fit, and name the reads
+        # dropped with the rest, so that the reviewer can repeat them.
         if len(answers) == len(calls):
-            evidence_calls = [speaker["tool_calls"][k] for k, i in enumerate(answers) if i in keep]
-        else:
-            evidence_calls = [c for c in speaker.get("tool_calls") or [] if c["id"] in kept_ids]
-        dropped = len(answers) - len(keep)
-        bare = [dict(speaker, tool_calls=evidence_calls)] + [
-            dict(rest[i], content=shorten_result(rest[i]["content"], names[i], 0)
-                 + (f"; {dropped} other calls in this turn were dropped for room, call them again separately"
-                    if n == 0 and dropped else ""))
-            for n, i in enumerate(keep)]
-        if fits(bare):
-            trace("context_fitted", part="evidence only", dropped=dropped)
-            return bare
+            evidence = [k for k, i in enumerate(answers) if names.get(i) in EVIDENCE_TOOLS]
+            for count in range(len(evidence), 0, -1):
+                kept, dropped = evidence[:count], len(answers) - count
+                named = [f'{calls[k]["function"]["name"]} {calls[k]["function"]["arguments"]}' for k in evidence[count:]]
+                note = ""
+                if dropped:
+                    note = f"; {dropped} other calls in this turn were dropped for room, call them again separately"
+                    if named:
+                        note += " (" + ", ".join(named[:10]) + (f" and {len(named) - 10} more" if len(named) > 10 else "") + ")"
+                bare = [dict(speaker, tool_calls=[speaker["tool_calls"][k] for k in kept])] + [
+                    dict(rest[answers[k]], content=shorten_result(rest[answers[k]]["content"], names[answers[k]], 0)
+                         + (note if n == 0 else ""))
+                    for n, k in enumerate(kept)]
+                if fits(bare):
+                    trace("context_fitted", part="evidence only", dropped=dropped)
+                    return bare
     return None
 
 
@@ -1064,16 +1067,12 @@ def page_fits(text: str, tool_name: str) -> bool:
     pages, third = page
     reads, words, others = EVIDENCE_TURN.get()
     share = max(1, reads)
-    if not others:
-        # Up to three reads split the room kept for three, envelopes they leave unused included;
-        # every read keeps at least a third. The turn's own words come out of it.
-        budget = max(third, (pages + page_overhead(3) - page_overhead(share)) // share)
-        budget -= max(0, words - TURN_WORDS) // share
-    else:
-        # Beside other results, a read gets the common bound fit_exchange would cut the turn to:
-        # a smaller result is charged in full, a larger one only up to that bound.
-        room = (pages + page_overhead(3) - page_overhead(share + len(others))
-                - max(0, words - TURN_WORDS))
+    # Up to three reads split the room kept for three, envelopes they leave unused included, less
+    # what the turn's own words and other calls add. Beside other results a read gets the common
+    # bound fit_exchange would cut the turn to: a smaller result is charged in full, a larger one
+    # only up to that bound. Every read keeps at least a third.
+    room = pages + page_overhead(3) - page_overhead(share) - max(0, words - TURN_WORDS)
+    if others:
         budget, high = 0, max(room, 0) + 1
         while high - budget > 1:
             middle = (budget + high) // 2
@@ -1081,7 +1080,9 @@ def page_fits(text: str, tool_name: str) -> bool:
                 budget = middle
             else:
                 high = middle
-    return len(json.dumps(text)) <= max(256, budget)
+    else:
+        budget = room // share
+    return len(json.dumps(text)) <= max(256, third, budget)
 
 
 @tool("list_evidence", "Index retained runtime tool observations for this independent review. "
@@ -1105,6 +1106,8 @@ def list_evidence(offset: int) -> str:
             break
         items.append(item)
     if not items and offset < len(evidence):
+        if EVIDENCE_PAGE.get() is not None:
+            return f"{NO_ROOM} for the evidence index at offset {offset}; list it again with fewer calls beside it"
         return "ERROR: evidence page limit is too small for an index entry"
     return json_text({"total_records": len(evidence), "items": items,
                       "next_offset": offset + len(items) if offset + len(items) < len(evidence) else None})
@@ -1141,6 +1144,8 @@ def read_evidence(index: int, offset: int) -> str:
         else:
             too_long = middle
     if not fits:
+        if EVIDENCE_PAGE.get() is not None:
+            return f"{NO_ROOM} for evidence record {index} at offset {offset}; read it again with fewer calls beside it"
         return "ERROR: evidence page limit is too small for a record page"
     return page(offset + fits)
 
@@ -1388,13 +1393,15 @@ def _run_agent(task: str, system: str, tool_names: list[str], label: str,
                 continue
             token = None
             if group is reads:
+                # What the turn adds besides its reads: its text, every other call and envelope, the
+                # think results; the other results' sizes are charged by page_fits.
                 thinks = [i for i in others if calls[i]["name"] == "think"]
                 words = prompt_size([{"role": "assistant", "content": text or None, "tool_calls": [
                     {"id": calls[i]["id"], "type": "function",
                      "function": {"name": calls[i]["name"], "arguments": calls[i]["arguments"]}}
-                    for i in thinks]}] + [{"role": "tool", "tool_call_id": calls[i]["id"], "content": results[i]}
-                                          for i in thinks], [])
-                sizes = tuple(len(json.dumps(results[i])) for i in others if i not in thinks)
+                    for i in others]}] + [{"role": "tool", "tool_call_id": calls[i]["id"],
+                                           "content": results[i] if i in thinks else ""} for i in others], [])
+                sizes = tuple(len(json.dumps(results[i])) - 2 for i in others if i not in thinks)
                 token = EVIDENCE_TURN.set((len(reads), words, sizes))
             try:
                 batch = [calls[i] for i in group]
