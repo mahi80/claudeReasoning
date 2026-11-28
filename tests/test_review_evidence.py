@@ -344,6 +344,67 @@ class ReviewEvidenceTests(unittest.TestCase):
                             for n, m in enumerate(results)))
         self.assertLessEqual(self.h.prompt_size(messages, []), 16384 - 2048 - 4096)
 
+    def test_parallel_reads_beside_a_long_brief_at_max_each_get_a_third(self):
+        self.budget.observations = [{"agent": "worker", "tool": "read_file", "arguments": json.dumps({"path": f"f{n}.txt"}),
+                                     "result": f"record {n} " + "x" * 6000} for n in range(3)]
+        requests = []
+
+        def model(messages, tools, max_tokens=4096, extras=None):
+            if messages[0]["content"].startswith("Summarise this agent transcript"):
+                return self.h.Reply("SUMMARY: pages already read.", [])
+            requests.append(messages)
+            if messages[-1]["role"] == "tool":
+                return self.h.Reply("PASS", [])
+            return self.h.Reply("", [{"id": f"call_{n}", "name": "read_evidence",
+                                      "arguments": json.dumps({"index": n, "offset": 0})} for n in range(3)])
+        with patch.object(self.h, "call_model", side_effect=model):
+            verdict = self.h.review("T" * 2000, "A" * 3000, "max")
+        self.assertEqual(verdict, "PASS")
+        pages = [json.loads(m["content"]) for m in requests[-1] if m["role"] == "tool"]
+        self.assertEqual([page["index"] for page in pages], [0, 1, 2])
+        self.assertTrue(all(len(page["content"]) >= 300 for page in pages), [len(p["content"]) for p in pages])
+
+    def test_a_think_call_beside_each_read_does_not_cut_the_page(self):
+        self.budget.observations = [{"agent": "worker", "tool": "read_file", "arguments": "{}",
+                                     "result": "line of text\n" * 900}]
+        for effort in ("xhigh", "max"):
+            with self.subTest(effort=effort):
+                requests = []
+
+                def model(messages, tools, max_tokens=4096, extras=None):
+                    if messages[0]["content"].startswith("Summarise this agent transcript"):
+                        return self.h.Reply("SUMMARY: " + "record 0 is being read page by page. " * 60, [])
+                    requests.append(messages)
+                    offset = 0
+                    if messages[-1]["role"] == "tool":
+                        offset = json.loads(messages[-1]["content"])["next_offset"]
+                        if offset is None:
+                            return self.h.Reply("PASS", [])
+                    step = len(requests)
+                    return self.h.Reply("Next page.", [
+                        {"id": f"think{step}", "name": "think",
+                         "arguments": json.dumps({"thought": "Checking whether the record shows the tests ran. " * 8})},
+                        {"id": f"read{step}", "name": "read_evidence",
+                         "arguments": json.dumps({"index": 0, "offset": offset})}])
+                with patch.object(self.h, "call_model", side_effect=model):
+                    verdict = self.h.review("T" * 1000, "A" * 600, effort)
+                self.assertEqual(verdict, "PASS")
+                pages = [m["content"] for messages in requests for m in messages[-1:] if m["role"] == "tool"]
+                self.assertTrue(pages and all("[context clipped]" not in page for page in pages))
+
+    def test_compaction_shows_the_summariser_whole_results_when_they_fit(self):
+        turns = [{"role": "assistant", "content": None, "tool_calls": [
+                     {"id": "c0", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}]},
+                 {"role": "tool", "tool_call_id": "c0", "content": "start " + "x" * 5000 + " end"}]
+        prompts = []
+
+        def summariser(messages, tools, max_tokens=4096, extras=None):
+            prompts.append(messages[0]["content"])
+            return self.h.Reply("SUMMARY", [])
+        with patch.object(self.h, "call_model", side_effect=summariser):
+            self.h.compact(turns, "", keep_recent=0)
+        self.assertIn("x" * 5000 + " end", prompts[0])
+
     def test_index_entries_say_enough_to_choose_a_record(self):
         self.budget.observations[3] = {"agent": "worker", "tool": "run_shell",
                                        "arguments": json.dumps({"command": "pytest"}),

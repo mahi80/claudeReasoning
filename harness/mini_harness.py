@@ -102,8 +102,10 @@ GUIDANCE = {   # the behavioural half of a level: one line added to every system
 BUDGET = contextvars.ContextVar("budget", default=None)
 TOOL_SCOPE = contextvars.ContextVar("tool_scope", default=())
 REVIEW_EVIDENCE = contextvars.ContextVar("review_evidence", default=None)
-EVIDENCE_PAGE = contextvars.ContextVar("evidence_page", default=None)   # request bytes per reviewer turn
-EVIDENCE_SHARE = contextvars.ContextVar("evidence_share", default=1)     # tool calls sharing that turn
+EVIDENCE_PAGE = contextvars.ContextVar("evidence_page", default=None)   # (three reads' pages, a third)
+EVIDENCE_TURN = contextvars.ContextVar("evidence_turn", default=(1, 0))  # (reads this turn, its other bytes)
+EVIDENCE_TOOLS = ("list_evidence", "read_evidence")
+TURN_WORDS = 512        # request bytes of a reviewer turn's own words before its pages give way
 
 
 class BudgetExceeded(RuntimeError):
@@ -618,11 +620,20 @@ def compact(turns: list[dict], summary: str, keep_recent: int = KEEP_RECENT) -> 
     overhead = prompt_size([{"role": "user", "content": instruction}], [])
     if overhead > limit:
         raise ValueError("LLM_CONTEXT_WINDOW leaves no room for a compaction prompt")
-    lines = [m["role"] + ": "
-             + clip_bytes(json.dumps(m.get("tool_calls") or m.get("content"),
-                                    ensure_ascii=False), 1500) for m in old]
-    transcript = (f"Earlier summary: {summary}\n\n" if summary else "") + "\n".join(lines)
     available = limit - overhead
+
+    def transcript_at(per: int) -> str:
+        lines = [m["role"] + ": "
+                 + clip_bytes(json.dumps(m.get("tool_calls") or m.get("content"),
+                                        ensure_ascii=False), per) for m in old]
+        return (f"Earlier summary: {summary}\n\n" if summary else "") + "\n".join(lines)
+
+    # Show the summariser as much of each message as the prompt holds, at least 1,500 bytes.
+    per = max(1500, (available - len(summary.encode("utf-8"))) // len(old))
+    transcript = transcript_at(per)
+    while per > 1500 and prompt_size([{"role": "user", "content": instruction + transcript}], []) > limit:
+        per = max(1500, per * 3 // 4)
+        transcript = transcript_at(per)
     prompt = instruction + clip_bytes(transcript, available)
     while prompt_size([{"role": "user", "content": prompt}], []) > limit:
         available //= 2
@@ -925,15 +936,21 @@ def json_text(value) -> str:
 
 
 def page_fits(text: str, tool_name: str) -> bool:
-    """Within the tool's limit and, during a review, within this call's share of the room the
-    reviewer's turn has for its tool results, counted as the escaped bytes the request carries."""
+    """Within the tool's limit and, during a review, within this read's share of the room the
+    reviewer's turn has for evidence, counted as the escaped bytes the request carries."""
     if len(text.encode("utf-8")) > min(MAX_TOOL_CHARS, REGISTRY[tool_name].max_chars):
         return False
-    room = EVIDENCE_PAGE.get()
-    if room is None:
+    page = EVIDENCE_PAGE.get()
+    if page is None:
         return True
-    share = EVIDENCE_SHARE.get()
-    return len(json.dumps(text)) <= (room - page_overhead(share)) // share
+    pages, third = page
+    reads, own = EVIDENCE_TURN.get()
+    share = max(1, reads)
+    # Up to three reads split the room kept for three, envelopes they leave unused included;
+    # every read keeps at least a third. The turn's own words and other calls come out of it.
+    budget = max(third, (pages + page_overhead(3) - page_overhead(share)) // share)
+    budget -= max(0, own - TURN_WORDS) // share
+    return len(json.dumps(text)) <= max(256, budget)
 
 
 @tool("list_evidence", "Index retained runtime tool observations for this independent review. "
@@ -1082,10 +1099,10 @@ def review(task: str, answer: str, effort: str) -> str:
                 f"\n\n[Runtime-observed tool activity]\n{activity}")
 
     # Fit the brief and the evidence reads to the room this reviewer really has: its request
-    # limit at this effort, minus its fixed prompt, its own words and the start and end of the
-    # summary of pages already read. The brief takes at most half of that room. The rest is
-    # shared by each turn's tool results, calls and message envelopes included: one read gets
-    # all of it and three parallel reads a third each.
+    # limit at this effort, minus its fixed prompt, its own words, three reads' calls and
+    # envelopes, and the start and end of the summary of pages already read. The brief takes at
+    # most half of that room and the rest holds three pages; one or two reads in a turn share
+    # it, and every read gets at least a third.
     level = EFFORTS[effort]
     limit = CONTEXT_WINDOW - budgets(level)[0] - 4096
     system, schemas = f"{REVIEWER_SYSTEM}\n\n{GUIDANCE[level.name]}", [REGISTRY[n] for n in tools if n in REGISTRY]
@@ -1094,14 +1111,14 @@ def review(task: str, answer: str, effort: str) -> str:
         return prompt_size(build_messages(system, brief(activity), "", []), schemas)
 
     base = pinned("")
-    room = limit - base - 512 - SUMMARY_FLOOR       # its own words, the summary of pages read
+    room = limit - base - TURN_WORDS - page_overhead(3) - SUMMARY_FLOOR   # words, three reads, summary
     allowance = max(0, min(MAX_TOOL_CHARS, room // 2))
     activity = evidence_brief(evidence, allowance)
     while allowance and pinned(activity) - base > room // 2:
         allowance = allowance * 4 // 5
         activity = evidence_brief(evidence, allowance)
-    turn_room = max(512 + page_overhead(1), room - (pinned(activity) - base))
-    evidence_token, page_token = REVIEW_EVIDENCE.set(evidence), EVIDENCE_PAGE.set(turn_room)
+    pages = room - (pinned(activity) - base)          # three reads' pages, their envelopes kept apart
+    evidence_token, page_token = REVIEW_EVIDENCE.set(evidence), EVIDENCE_PAGE.set((pages, max(512, pages // 3)))
     try:
         return run_agent(brief(activity), REVIEWER_SYSTEM, tools, label="reviewer", effort=effort)
     except ValueError as err:
@@ -1231,7 +1248,11 @@ def _run_agent(task: str, system: str, tool_names: list[str], label: str,
             turn["reasoning"] = reply.thought         # thoughts stay between tool calls
         turns.append(turn)
         run = lambda c: execute(c, allowed, seen)
-        share = EVIDENCE_SHARE.set(max(1, sum(c["name"] != "think" for c in calls)))
+        others = [c for c in calls if c["name"] not in EVIDENCE_TOOLS]
+        own = prompt_size([{"role": "assistant", "content": text or None, "tool_calls": [
+            {"id": c["id"], "type": "function", "function": {"name": c["name"], "arguments": c["arguments"]}}
+            for c in others]}] + [{"role": "tool", "tool_call_id": c["id"], "content": "noted"} for c in others], [])
+        share = EVIDENCE_TURN.set((len(calls) - len(others), own))
         try:                                          # a reviewer's reads split its turn's room
             if len(calls) > 1 and all(c["name"] in allowed and allowed[c["name"]].parallel
                                       for c in calls):
@@ -1242,7 +1263,7 @@ def _run_agent(task: str, system: str, tool_names: list[str], label: str,
             else:
                 results = [run(c) for c in calls]     # order may matter: one by one
         finally:
-            EVIDENCE_SHARE.reset(share)
+            EVIDENCE_TURN.reset(share)
         for c, result in zip(calls, results):
             if label != "reviewer" and c["name"] != "think":
                 budget = BUDGET.get()
