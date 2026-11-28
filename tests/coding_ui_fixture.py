@@ -38,6 +38,8 @@ class Fixture:
                           AGENT_WORKSPACE=str(self.workspace), AGENT_SKILLS=str(ROOT / "skills"),
                           AGENT_TRACE=str(self.state / "trace.jsonl"), AGENT_CHECKPOINTS=str(self.state / "checkpoints"),
                           AGENT_DELIVERY_CONFIG=str(config), AGENT_INTEGRATIONS_CONFIG=str(integrations),
+                          AGENT_SANDBOX_COMMAND=json.dumps([sys.executable, str(ROOT / "tests" / "sandbox_shim.py"),
+                                                            str(self.state / "sandbox.log")]),
                           AGENT_MCP_CONFIG="", RUNPOD_POD_ID="", AGENT_AUTO_APPROVE="0",
                           FIXTURE_CONNECTOR_TOKEN="fixture-token", NO_PROXY="127.0.0.1,localhost", no_proxy="127.0.0.1,localhost")
         import server

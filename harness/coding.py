@@ -95,7 +95,9 @@ def run(task: str, effort: str = "high", resume: bool = False,
         return Result("accepted", answer, checks, verdict)
     except h.BudgetExceeded as err:
         h.trace("budget_limit", reason=str(err), agent="coding")
-        return Result("stopped", f"Stopped at the {err}; inspect the coding checkpoint.", checks)
+        return Result("stopped", f"Stopped at the {err}; inspect the coding checkpoint.{h.published_note()}", checks)
+    except AssertionError:
+        raise
     except Exception as err:
         return Result("failed", f"Coding run failed: {type(err).__name__}", checks)
     finally:

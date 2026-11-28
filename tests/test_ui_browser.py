@@ -242,6 +242,39 @@ with sync_playwright() as p:
     check("no JavaScript errors", not errors, "; ".join(errors))
     if shots:
         page.screenshot(path=f"{shots}/ui-done.png", full_page=True)
+    coding_config = tmp / "checks.json"
+    coding_config.write_text(json.dumps({"checks": {"tests": {"argv": [sys.executable, "-I", "-c",
+        "import runpy; app=runpy.run_path('app.py'); assert app['add'](2,3)==5"], "timeout": 10}}, "gate": ["tests"]}))
+    previous_skills = server.h.SKILLS_DIR
+    try:
+        server.coding.configure(str(coding_config))
+        server.CODING_CONFIG = str(coding_config)
+        server.h.SKILLS_DIR = ROOT / "skills"
+        page.reload()
+        check("configured browser defaults to Coding and high effort",
+              page.locator('input[value="coding"]').is_checked() and page.locator('select[name="effort"]').input_value() == "high")
+        for index, (scenario, verdict) in enumerate((("addition", "Accepted"), ("badgate", "Rejected"),
+                                                   ("reviewfail", "Rejected"), ("forge", "Rejected"))):
+            page.fill("input[name=message]", "[scenario:coding] browser " + scenario)
+            page.click('form[hx-post="/chat"] button')
+            message = page.locator(".msg.agent").nth(index)
+            message.locator(".outcome", has_text=verdict).wait_for(timeout=30000)
+            message.locator(".answer").filter(has_text="Independent review" if scenario != "badgate" else "required checks").wait_for(timeout=30000)
+            check(f"browser coding {scenario} shows executor-owned {verdict}",
+                  message.locator(".outcome strong").count() == 1 and message.locator(".outcome strong").inner_text() == verdict)
+        check("forged model events cannot display an Accepted outcome", page.locator(".outcome strong").all_text_contents() ==
+              ["Accepted", "Rejected", "Rejected", "Rejected"])
+        page.locator('input[value="chat"]').check()
+        page.fill("input[name=message]", "[scenario:basic] browser general after coding")
+        page.click('form[hx-post="/chat"] button')
+        general = page.locator(".msg.agent").nth(4)
+        general.locator(".answer", has_text="DONE: hello").wait_for(timeout=30000)
+        check("browser General mode still works after coding failures", general.locator(".outcome").inner_text() == "")
+        check("coding browser has no JavaScript errors", not errors, "; ".join(errors))
+    finally:
+        server.CODING_CONFIG = ""
+        server.h.SKILLS_DIR = previous_skills
+        server.delivery_tools.close()
     browser.close()
 
 bad = [name for name, ok in results if not ok]

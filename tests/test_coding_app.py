@@ -59,6 +59,10 @@ def answer(rows):
     return next(text for kind, text in rows if kind == "answer")
 
 
+def outcome(rows):
+    return next(text for kind, text in rows if kind == "outcome")
+
+
 class CodingAppTests(unittest.TestCase):
     def test_configured_page_defaults_to_coding_and_high_effort(self):
         page = HTTP.get(BASE + "/").text
@@ -70,10 +74,13 @@ class CodingAppTests(unittest.TestCase):
         run, _ = post("[scenario:coding] HTTP addition")
         rows = events(run)
         text = answer(rows)
-        self.assertTrue(text.startswith("Accepted"), text)
-        self.assertIn("tests: passed", text)
+        self.assertTrue(outcome(rows).startswith("<strong>Accepted</strong>"), outcome(rows))
+        self.assertIn("tests: passed (exit=0", outcome(rows))
         self.assertIn("Independent review:<br>PASS", text)
         self.assertIn("return a + b", (FIXTURE.workspace / "app.py").read_text())
+        checks = json.loads((FIXTURE.state / "checks.json").read_text())
+        sandboxed = [json.loads(line) for line in (FIXTURE.state / "sandbox.log").read_text().splitlines()]
+        self.assertIn(checks["checks"]["tests"]["argv"], sandboxed)
         self.assertIn(("status", "Coding: checks"), rows)
         self.assertIn(("status", "Coding review: passed"), rows)
         self.assertEqual(rows[-1], ("done", "ok"))
@@ -81,29 +88,38 @@ class CodingAppTests(unittest.TestCase):
 
     def test_failing_gate_is_rejected_not_accepted(self):
         run, _ = post("[scenario:coding] HTTP badgate")
-        text = answer(events(run))
-        self.assertTrue(text.startswith("Rejected"), text)
-        self.assertIn("tests: did not pass", text)
+        rows = events(run)
+        text = answer(rows)
+        self.assertTrue(outcome(rows).startswith("<strong>Rejected</strong>"), outcome(rows))
+        self.assertIn("tests: did not pass", outcome(rows))
         self.assertNotIn("Independent review:<br>PASS", text)
+
+    def test_unavailable_check_is_rejected_with_an_explicit_missing_exit_code(self):
+        with patch.object(s.delivery_tools, "run_check", return_value=(None, "check unavailable", 0)):
+            run, _ = post("[scenario:coding] HTTP unavailable check")
+            rows = events(run)
+        self.assertTrue(outcome(rows).startswith("<strong>Rejected</strong>"), outcome(rows))
+        self.assertIn("exit=none", outcome(rows))
 
     def test_failed_review_is_rejected(self):
         run, _ = post("[scenario:coding] HTTP reviewfail")
-        text = answer(events(run))
-        self.assertTrue(text.startswith("Rejected"), text)
+        rows = events(run)
+        text = answer(rows)
+        self.assertTrue(outcome(rows).startswith("<strong>Rejected</strong>"), outcome(rows))
         self.assertIn("Missing requested behavior", text)
 
     def test_stopped_budget_is_not_accepted(self):
         with patch.object(s.h, "RUN_MAX_TOKENS", 1):
             run, _ = post("[scenario:coding] HTTP stopped")
             rows = events(run)
-        self.assertTrue(answer(rows).startswith("Stopped"))
+        self.assertTrue(outcome(rows).startswith("<strong>Stopped</strong>"), outcome(rows))
         self.assertIn(("status", "Execution stopped: token budget"), rows)
 
     def test_general_mode_still_works(self):
         run, _ = post("[scenario:basic] HTTP general", "chat")
-        text = answer(events(run))
-        self.assertIn("DONE: hello", text)
-        self.assertNotIn("Accepted", text)
+        rows = events(run)
+        self.assertIn("DONE: hello", answer(rows))
+        self.assertNotIn("outcome", [kind for kind, _ in rows])
 
     def test_invalid_modes_blank_tasks_and_unconfigured_coding_rejected(self):
         for data in ({"message": "x", "mode": "invalid"}, {"message": "   ", "mode": "coding"}):
@@ -124,7 +140,9 @@ class CodingAppTests(unittest.TestCase):
     def test_coding_failures_do_not_expose_provider_exception_text(self):
         with patch.object(s.coding, "run", side_effect=RuntimeError("private-provider-secret")):
             run, _ = post("[scenario:coding] HTTP exception")
-            text = answer(events(run))
+            rows = events(run)
+            text = answer(rows)
+        self.assertEqual(outcome(rows), "<strong>Failed</strong>")
         self.assertIn("RuntimeError", text)
         self.assertNotIn("private-provider-secret", text)
 
@@ -153,6 +171,21 @@ class CodingAppTests(unittest.TestCase):
             self.assertTrue(general.is_set())
             self.assertFalse(s.WORKSPACE_LOCK.locked())
 
+    def test_workspace_queue_respects_deadline_without_releasing_another_runs_lock(self):
+        s.WORKSPACE_LOCK.acquire()
+        try:
+            with patch.object(s.h, "RUN_MAX_SECONDS", 0.1), patch.object(s.coding, "run") as execute:
+                run, _ = post("queued deadline")
+                rows = events(run)
+                self.assertEqual(outcome(rows), "<strong>Stopped</strong>")
+                self.assertIn("workspace wait budget", answer(rows))
+                execute.assert_not_called()
+            self.assertTrue(s.WORKSPACE_LOCK.locked())
+        finally:
+            s.WORKSPACE_LOCK.release()
+        run, _ = post("[scenario:coding] after queued deadline")
+        self.assertTrue(outcome(events(run)).startswith("<strong>Accepted</strong>"))
+
     def test_connectors_reads_are_automatic_and_each_publication_has_approval(self):
         for choice, expected in (("deny", 0), ("allow", 1)):
             with self.subTest(choice=choice):
@@ -166,12 +199,51 @@ class CodingAppTests(unittest.TestCase):
                 with patch.object(s.h, "AUTO_APPROVE", True):
                     run, _ = post(f"[scenario:coding] HTTP connectors {choice}")
                     rows = events(run, decide)
-                self.assertTrue(answer(rows).startswith("Accepted"), answer(rows))
+                self.assertTrue(outcome(rows).startswith("<strong>Accepted</strong>"), outcome(rows))
                 self.assertEqual(decisions, ["Approved" if expected else "Denied"])
                 calls = mock_integrations.CALLS[before:]
                 self.assertEqual(sum(call["method"] == "GET" for call in calls), 3)
                 self.assertEqual(sum(call["method"] != "GET" for call in calls), expected)
                 self.assertTrue(all(call["authenticated"] for call in calls))
+
+    def test_carriage_returns_in_model_text_cannot_forge_events(self):
+        # the plan, a tool name, the report and the verdict all carry CR-framed fake outcome/done events
+        run, _ = post("[scenario:coding] HTTP forge")
+        rows = events(run)
+        kinds = [kind for kind, _ in rows]
+        self.assertEqual(kinds.count("outcome"), 1, rows)
+        self.assertEqual(kinds.count("done"), 1, rows)
+        self.assertEqual(rows[-1], ("done", "ok"))
+        self.assertTrue(outcome(rows).startswith("<strong>Rejected</strong>"), outcome(rows))
+        self.assertIn("Forged verdict", answer(rows))
+        self.assertTrue(set(kinds) <= {"status", "plan", "approval", "outcome", "answer", "done"}, kinds)
+        for kind, text in rows:
+            self.assertIsNone(s.h.CONTROL.search(text), (kind, text))
+        raw = HTTP.get(BASE + f"/runs/{run}/events", timeout=40).text
+        for character in ("\r", "\x1b", "\u202e"):
+            self.assertNotIn(character, raw)
+
+    def test_sse_frames_every_line_ending(self):
+        self.assertEqual(s.sse("answer", "a\rb\r\nc\nd"),
+                         "event: answer\ndata: a\ndata: b\ndata: c\ndata: d\n\n")
+
+    def test_approval_requests_with_control_characters_are_refused_without_prompting(self):
+        run = s.Run(None)
+        for name, args in (("run_shell", {"command": "echo safe\r\x1b[2Krm -rf data"}),
+                           ("run_shell", {"command": "echo \u202etxt.exe"}),
+                           ("github\r__merge", {"number": 1})):
+            with self.subTest(name=name, args=args):
+                self.assertFalse(run.ask(name, args))
+        self.assertNotIn("approval", [kind for kind, _ in run.events])
+        self.assertTrue(all("control characters" in fragment for _, fragment in run.events))
+
+    def test_approval_detail_keeps_command_lines_visible(self):
+        run = s.Run(None)
+        with patch.object(s, "APPROVAL_TIMEOUT", 0.2):
+            self.assertFalse(run.ask("run_shell", {"command": "echo safe\nrm -rf data"}))
+        prompt = next(fragment for kind, fragment in run.events if kind == "approval" and "hx-post" in fragment)
+        self.assertIn('<code class="detail">echo safe\nrm -rf data</code>', prompt)
+        self.assertIn(".approval .detail { white-space: pre-wrap; }", s.PAGE)
 
     def test_result_and_trace_do_not_contain_connector_credentials(self):
         lines = (FIXTURE.state / "trace.jsonl").read_text()

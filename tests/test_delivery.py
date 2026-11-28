@@ -221,7 +221,7 @@ check("delivery tools register with the right approval and repetition rules",
 out = dt.run_checks("env", "probe the environment")
 keys = set(next(line for line in out.splitlines() if line.startswith("KEYS=")).removeprefix("KEYS=").split(","))
 allowed_keys = {"PATH", "HOME", "TMPDIR", "TEMP", "TMP", "PASS_PROBE", "SYSTEMROOT", "SYSTEMDRIVE", "COMSPEC",
-                "PATHEXT", "WINDIR"}
+                "PATHEXT", "WINDIR", "PYTHONSAFEPATH"}
 # On Linux the check's own Python adds LC_CTYPE when it finds no locale (PEP 538 C-locale
 # coercion), so the probe may report it; what the harness hands over must still be the list.
 passed_env = set(dt.check_env(dt.CONFIG, dt.CONFIG.checks["env"]))

@@ -9,6 +9,7 @@ from __future__ import annotations
 import html
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -43,6 +44,15 @@ Level = Literal["low", "medium", "high", "xhigh", "max"]
 
 TOOLS = list(h.ORCHESTRATOR_TOOLS)
 
+
+def text(value) -> str:
+    """Model- or provider-derived text as HTML: escaped, with control characters removed."""
+    return html.escape(h.printable(str(value)))
+
+
+def sse(event: str, fragment: str) -> str:
+    # EventSource ends a line at CR, LF or CRLF, so every one of them must start a new data: line
+    return f"event: {event}\n" + "".join(f"data: {line}\n" for line in re.split(r"\r\n|\r|\n", fragment)) + "\n"
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -156,6 +166,10 @@ class Run:
             self.changed.notify_all()
 
     def ask(self, name: str, args: dict) -> bool:
+        command = args.get("command")
+        if h.CONTROL.search(name) or (isinstance(command, str) and h.CONTROL.search(command)):
+            self.emit("status", f"Refused approval for {text(name)}: the request contains control characters")
+            return False
         if not self.approval_lock.acquire(timeout=h.time_left(APPROVAL_TIMEOUT)):
             h.time_left(APPROVAL_TIMEOUT)
             return False
@@ -171,11 +185,11 @@ class Run:
                 f'<button hx-post="/runs/{self.id}/approval/{approval_id}/{choice}" '
                 f'hx-target="closest .approval-request" hx-swap="innerHTML">{label}</button>'
                 for choice, label in (("allow", "Approve"), ("deny", "Deny")))
-            detail = html.escape(str(args.get("command") or json.dumps(args)))
+            detail = html.escape(command if isinstance(command, str) else json.dumps(args, ensure_ascii=True))
             tool = html.escape(name)
             self.emit("approval", f'<div class="approval-request" id="approval-{approval_id}">'
                                   f"<p>The agent wants to use <code>{tool}</code>:"
-                                  f"<br><code>{detail}</code></p>{buttons}</div>")
+                                  f'<br><code class="detail">{detail}</code></p>{buttons}</div>')
             while True:
                 answered = self.answered.wait(h.time_left(
                     max(0, self.approval_deadline - time.monotonic())))
@@ -201,24 +215,24 @@ def on_trace(record: dict) -> None:
         return
     if record["event"] == "model" and record["tool_calls"]:
         who = {"worker": "Worker", "reviewer": "Reviewer"}.get(record["agent"], "Agent")
-        tools = html.escape(", ".join(record["tool_calls"]))
+        tools = text(", ".join(record["tool_calls"]))
         run.emit("status", f"{who} step {record['step']}: {tools}")
     elif record["event"] == "review":
         verdict = "passed" if record["passed"] else "changes requested"
         run.emit("status", f"Independent review: {verdict}")
     elif record["event"] == "plan":
-        run.emit("plan", html.escape(record["plan"]).replace("\n", "<br>"))
+        run.emit("plan", text(record["plan"]).replace("\n", "<br>"))
     elif record["event"] == "compact":
         run.emit("status", "Summarising earlier steps to free context")
     elif record["event"] == "worker_start":
-        run.emit("status", f"Delegating to worker: {html.escape(', '.join(record['tools']))}")
+        run.emit("status", f"Delegating to worker: {text(', '.join(record['tools']))}")
     elif record["event"] == "budget_limit":
-        run.emit("status", f"Execution stopped: {html.escape(record['reason'])}")
+        run.emit("status", f"Execution stopped: {text(record['reason'])}")
     elif record["event"] == "coding_stage":
-        run.emit("status", f"Coding: {html.escape(record['stage'])}")
+        run.emit("status", f"Coding: {text(record['stage'])}")
     elif record["event"] == "check":
         outcome = "passed" if record["exit"] == 0 else "did not pass"
-        run.emit("status", f"Check {html.escape(record['name'])}: {outcome}")
+        run.emit("status", f"Check {text(record['name'])}: {outcome}")
     elif record["event"] == "coding_review":
         run.emit("status", "Coding review: " + ("passed" if record["passed"] else "rejected"))
 
@@ -230,33 +244,45 @@ h.ask_operator = lambda name, args: bool(current_run() and current_run().ask(nam
 def work(run: Run, message: str, effort: str, mode: str = "chat") -> None:
     h.RUN_ID.set(run.id)
     locked = False
+    budget_token = None
     try:
+        budget_token = h.BUDGET.set(h.RunBudget(h.EFFORTS[effort]))
         if CODING_CONFIG:
             locked = WORKSPACE_LOCK.acquire(blocking=False)
             if not locked:
                 run.emit("status", "Waiting for the shared workspace")
-                WORKSPACE_LOCK.acquire()
-                locked = True
-        pod_manager.ensure_ready(lambda text: run.emit("status", html.escape(text)))
+                locked = WORKSPACE_LOCK.acquire(timeout=h.time_left(h.RUN_MAX_SECONDS or 900))
+                if not locked:
+                    raise h.BudgetExceeded("workspace wait budget")
+                h.time_left(120)
+        pod_manager.ensure_ready(lambda note: run.emit("status", text(note)))
         run.emit("status", f"Working at {EFFORT_LABELS[effort].lower()} effort")
         if mode == "coding":
             result = coding.run(message, effort=effort, extra_tools=tuple(EXTRA_TOOLS))
-            answer = f"{result.status.capitalize()}\n\n{result.answer}"
-            if result.checks:
-                answer += "\n\nRequired checks:\n" + "\n".join(
-                    f"{row['name']}: {'passed' if row['exit'] == 0 else 'did not pass'} "
-                    f"(exit={row['exit']}, {row['seconds']}s)" for row in result.checks)
+            # outcome and checks come only from the executor's structured result, never from model text
+            run.emit("outcome", f"<strong>{result.status.capitalize()}</strong>" + "".join(
+                f"<br>{text(row['name'])}: {'passed' if row['exit'] == 0 else 'did not pass'} "
+                f"(exit={int(row['exit']) if row['exit'] is not None else 'none'}, {float(row['seconds'])}s)" for row in result.checks))
+            answer = result.answer
             if result.review:
                 answer += "\n\nIndependent review:\n" + h.clip(result.review, 2000)
         else:
             answer = h.run_agent(message, h.orchestrator_system(), TOOLS, effort=effort)
-        run.emit("answer", html.escape(answer).replace("\n", "<br>"))
+        run.emit("answer", text(answer).replace("\n", "<br>"))
+    except h.BudgetExceeded as err:
+        if mode == "coding":
+            run.emit("outcome", "<strong>Stopped</strong>")
+        run.emit("answer", text(f"Stopped at the {err}.{h.published_note()}"))
     except Exception as err:
         detail = type(err).__name__ if mode == "coding" else f"{type(err).__name__}: {err}"
-        run.emit("answer", f'<span class="error">Run failed. {html.escape(detail)}</span>')
+        if mode == "coding":
+            run.emit("outcome", "<strong>Failed</strong>")
+        run.emit("answer", f'<span class="error">Run failed. {text(detail)}</span>')
     finally:
         if locked:
             WORKSPACE_LOCK.release()
+        if budget_token is not None:
+            h.BUDGET.reset(budget_token)
         pod_manager.touch()
         run.emit("status", "<span></span>")
         run.emit("approval", "<span></span>")
@@ -289,6 +315,8 @@ PAGE = """<!doctype html>
                       margin-bottom: 8px; }
   .approval:not(:empty) { margin-top: 6px; }
   .approval button { margin-right: 8px; padding: 6px 14px; }
+  .approval .detail { white-space: pre-wrap; }
+  .outcome:not(:empty) { margin-bottom: 8px; }
   .error { color: #a12626; }
   .session { padding: 0; justify-content: space-between; }
   .mode { display: flex; gap: 16px; }
@@ -346,6 +374,7 @@ def chat(request: Request, message: str = Form(...), effort: Level = Form("mediu
             '<div class="plan" sse-swap="plan"></div>'
             '<div class="status" sse-swap="status">Queued</div>'
             '<div class="approval" sse-swap="approval"></div>'
+            '<div class="outcome" sse-swap="outcome"></div>'
             '<div class="answer" sse-swap="answer"></div></div>')
 
 
@@ -376,8 +405,7 @@ def events(request: Request, run_id: str) -> StreamingResponse:
                 yield ": keep-alive\n\n"          # keeps idle proxies from closing us
                 continue
             for event, fragment in batch:
-                data = "\n".join("data: " + line for line in fragment.split("\n"))
-                yield f"event: {event}\n{data}\n\n"
+                yield sse(event, fragment)
             sent += len(batch)
             if finished and sent == len(run.events):
                 return

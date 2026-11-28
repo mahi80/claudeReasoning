@@ -24,6 +24,7 @@ from pathlib import Path, PureWindowsPath
 from typing import Callable
 
 from openai import APITimeoutError, OpenAI
+import process_runner
 
 # ---------------------------------------------------------------- configuration
 BASE_URL = os.environ.get("LLM_BASE_URL", "http://localhost:8000/v1")
@@ -45,6 +46,7 @@ KEEP_REASONING = os.environ.get("LLM_KEEP_REASONING", "0") == "1"
 MAX_TOOL_CHARS = 6000   # tool output handed back to the model
 KEEP_RECENT = 8         # messages kept word for word when compacting
 MCP_CONFIG = os.environ.get("AGENT_MCP_CONFIG", "")
+SANDBOX = os.environ.get("AGENT_SANDBOX_COMMAND", "")   # JSON argv prefix, e.g. another OS user or a container
 RUN_MAX_SECONDS = float(os.environ.get("AGENT_MAX_SECONDS", "900"))
 RUN_MAX_TOKENS = int(os.environ.get("AGENT_MAX_TOTAL_TOKENS", "100000"))
 RUN_MAX_COST = float(os.environ.get("AGENT_MAX_COST_USD", "0"))
@@ -100,6 +102,7 @@ GUIDANCE = {   # the behavioural half of a level: one line added to every system
 }
 BUDGET = contextvars.ContextVar("budget", default=None)
 TOOL_SCOPE = contextvars.ContextVar("tool_scope", default=())
+AGENT = contextvars.ContextVar("agent", default="main")   # who is asking, for approval prompts
 
 
 class BudgetExceeded(RuntimeError):
@@ -119,6 +122,7 @@ class RunBudget:
         self.input_price, self.output_price = INPUT_PRICE, OUTPUT_PRICE
         self.tokens = self.reserved_tokens = self.workers = 0
         self.observations: list[dict] = []
+        self.published: list[str] = []
         self.cost = self.reserved_cost = 0.0
         self.stopped = ""
         self.lock = threading.RLock()
@@ -171,6 +175,23 @@ class RunBudget:
 def time_left(cap: float) -> float:
     budget = BUDGET.get()
     return min(cap, budget.remaining()) if budget is not None else cap
+
+
+def record_publication(tool: str, result: str) -> None:
+    """A write a provider accepted; kept for the answer even if the run stops before the step is saved."""
+    trace("published", tool=tool, result=clip(result, 500))
+    budget = BUDGET.get()
+    if budget is not None:
+        with budget.lock:
+            budget.published.append(f"{tool}: {clip(result, 300)}")
+
+
+def published_note() -> str:
+    budget = BUDGET.get()
+    if budget is None or not budget.published:
+        return ""
+    return "\nAlready sent to providers before stopping; do not repeat:\n" + "\n".join(
+        "- " + line for line in budget.published)
 
 
 def budgets(effort: Effort) -> tuple[int, int]:
@@ -362,6 +383,22 @@ def is_read_only(command: str) -> bool:
     return read_only_args(command) is not None
 
 
+def sandbox_prefix() -> list[str]:
+    """The operator's command prefix for anything that may run model-written code; [] when unset."""
+    if not SANDBOX:
+        return []
+    prefix = json.loads(SANDBOX)
+    if not isinstance(prefix, list) or not prefix or not all(isinstance(word, str) and word for word in prefix):
+        raise ValueError("AGENT_SANDBOX_COMMAND must be a JSON list of command-line words")
+    return prefix
+
+
+def shell_argv(command: str) -> list[str]:
+    if os.name == "nt":
+        return [os.environ.get("COMSPEC", "cmd.exe"), "/d", "/s", "/c", command]
+    return ["/bin/sh", "-c", command]
+
+
 @tool("run_shell", "Run one shell command in the workspace and return its exit code and "
       "output. Use it for tests, builds and searches. Read-only commands with safe flags "
       "and literal workspace paths run without a shell; anything else needs approval.",
@@ -371,9 +408,13 @@ def run_shell(command: str) -> str:
     args = read_only_args(command)
     if args is None and not (AUTO_APPROVE or ask_operator("run_shell", {"command": command})):
         return denial(REGISTRY["run_shell"])
-    done = subprocess.run(args if args is not None else command, shell=args is None,
-                          cwd=WORKSPACE, env=env, capture_output=True, text=True,
-                          timeout=time_left(120))
+    prefix = sandbox_prefix()
+    if prefix:
+        target, shell = prefix + (args if args is not None else shell_argv(command)), False
+    else:
+        target, shell = (args if args is not None else command), args is None
+    done = process_runner.run(target, shell=shell, cwd=WORKSPACE, env=env,
+                              timeout=time_left(120), remaining=time_left)
     time_left(120)
     return f"exit={done.returncode}\n{done.stdout}{done.stderr}"
 
@@ -544,6 +585,14 @@ def clip(text: str, limit: int) -> str:
     return f"{text[:half]}\n...[{cut} characters clipped]...\n{text[-half:]}"
 
 
+CONTROL = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069]")
+
+
+def printable(text: str) -> str:
+    """Model-derived text that cannot start an SSE line, move a terminal cursor or reorder text."""
+    return CONTROL.sub("", text.replace("\r\n", "\n").replace("\r", "\n"))
+
+
 def execute(call: dict, allowed: dict[str, Tool], seen: Counter) -> str:
     """Run one tool call. Every failure returns text the model can act on."""
     name, raw = call["name"], call["arguments"] or "{}"
@@ -568,9 +617,8 @@ def execute(call: dict, allowed: dict[str, Tool], seen: Counter) -> str:
         return denial(t)
     time_left(120)
     try:
-        result = clip(str(t.fn(**args)), t.max_chars)
-        time_left(120)
-        return result
+        # once a tool has run, its result is returned so the step records it; the next call stops
+        return clip(str(t.fn(**args)), t.max_chars)
     except BudgetExceeded:
         raise
     except TypeError as err:
@@ -744,6 +792,7 @@ def run_agent(task: str, system: str, tool_names: list[str], label: str = "main"
         budget = RunBudget(EFFORTS[effort])
         budget_token = BUDGET.set(budget)
     scope_token = TOOL_SCOPE.set(tuple(n for n in tool_names if n in REGISTRY))
+    agent_token = AGENT.set(label if label == "main" else f"{label} ({' '.join(task.split())[:60]})")
     try:
         budget.remaining()
         answer = _run_agent(task, system, tool_names, label, resume, effort)
@@ -751,9 +800,10 @@ def run_agent(task: str, system: str, tool_names: list[str], label: str = "main"
         if label != "main" and not owner:
             raise
         trace("budget_limit", reason=str(err), agent=label)
-        answer = f"Stopped at the {err} before finishing. Inspect the trace and checkpoint."
+        answer = f"Stopped at the {err} before finishing. Inspect the trace and checkpoint.{published_note()}"
     finally:
         TOOL_SCOPE.reset(scope_token)
+        AGENT.reset(agent_token)
         if owner:
             BUDGET.reset(budget_token)
         if label == "main" or owner:
@@ -850,15 +900,26 @@ def _run_agent(task: str, system: str, tool_names: list[str], label: str,
         if KEEP_REASONING and reply.thought:
             turn["reasoning"] = reply.thought         # thoughts stay between tool calls
         turns.append(turn)
-        run = lambda c: execute(c, allowed, seen)
+        def run(c):
+            try:
+                return execute(c, allowed, seen), None
+            except BudgetExceeded as err:
+                return (f"ERROR: the run stopped at the {err} during this call; it may not have finished. "
+                        "Inspect state before repeating it."), err
         if len(calls) > 1 and all(c["name"] in allowed and allowed[c["name"]].parallel
                                   for c in calls):
             with ThreadPoolExecutor(max_workers=4) as pool:   # e.g. several subagents
                 jobs = [pool.submit(contextvars.copy_context().run, run, c)
                         for c in calls]
-                results = [job.result() for job in jobs]
+                outcomes = [job.result() for job in jobs]
         else:
-            results = [run(c) for c in calls]         # order may matter: one by one
+            outcomes = []                             # order may matter: one by one
+            for c in calls:
+                if any(err for _, err in outcomes):
+                    outcomes.append(("ERROR: not run: the run had already stopped.", None))
+                else:
+                    outcomes.append(run(c))
+        results = [result for result, _ in outcomes]
         for c, result in zip(calls, results):
             if label != "reviewer" and c["name"] != "think":
                 budget = BUDGET.get()
@@ -870,6 +931,9 @@ def _run_agent(task: str, system: str, tool_names: list[str], label: str,
             turns.append({"role": "tool", "tool_call_id": c["id"], "content": result})
         if main:
             save_checkpoint(task, summary, turns)
+        stop = next((err for _, err in outcomes if err), None)
+        if stop:
+            raise stop
     trace("step_limit", agent=label)
     return f"Stopped at the {limit}-step limit before finishing. {summary}".strip()
 
