@@ -103,7 +103,7 @@ BUDGET = contextvars.ContextVar("budget", default=None)
 TOOL_SCOPE = contextvars.ContextVar("tool_scope", default=())
 REVIEW_EVIDENCE = contextvars.ContextVar("review_evidence", default=None)
 EVIDENCE_PAGE = contextvars.ContextVar("evidence_page", default=None)   # (three reads' pages, a third)
-EVIDENCE_TURN = contextvars.ContextVar("evidence_turn", default=(1, 0))  # (reads this turn, its other bytes)
+EVIDENCE_TURN = contextvars.ContextVar("evidence_turn", default=(1, 0))  # (calls sharing a turn, its own words)
 EVIDENCE_TOOLS = ("list_evidence", "read_evidence")
 TURN_WORDS = 512        # request bytes of a reviewer turn's own words before its pages give way
 
@@ -628,8 +628,11 @@ def compact(turns: list[dict], summary: str, keep_recent: int = KEEP_RECENT) -> 
                                         ensure_ascii=False), per) for m in old]
         return (f"Earlier summary: {summary}\n\n" if summary else "") + "\n".join(lines)
 
-    # Show the summariser as much of each message as the prompt holds, at least 1,500 bytes.
-    per = max(1500, (available - len(summary.encode("utf-8"))) // len(old))
+    # A reviewer's summary is all it keeps of the pages it read, so during a review the summariser
+    # sees as much of each message as its prompt holds; other agents keep 1,500 bytes of each.
+    per = 1500
+    if EVIDENCE_PAGE.get() is not None:
+        per = max(1500, (available - len(summary.encode("utf-8"))) // len(old))
     transcript = transcript_at(per)
     while per > 1500 and prompt_size([{"role": "user", "content": instruction + transcript}], []) > limit:
         per = max(1500, per * 3 // 4)
@@ -666,6 +669,43 @@ def summary_floor(summary: str) -> str:
     return clip_bytes(summary, low)
 
 
+def shorten_result(content: str, tool: str | None, bound: int) -> str:
+    """A tool result cut to at most `bound` bytes. An evidence or index page loses its end, not its
+    middle, and its next_offset points at the first part no longer shown, so paging on still reads
+    everything; any other result keeps its start and end around a marker."""
+    if len(content.encode("utf-8")) <= bound:
+        return content
+    try:
+        page = json.loads(content) if tool in EVIDENCE_TOOLS else None
+    except ValueError:
+        page = None
+    if (tool == "read_evidence" and isinstance(page, dict) and isinstance(page.get("content"), str)
+            and type(page.get("offset")) is int):
+        total = len(page["content"])
+
+        def shown(n: int) -> str:
+            return json_text(dict(page, content=page["content"][:n], next_offset=page["offset"] + n))
+    elif (tool == "list_evidence" and isinstance(page, dict) and isinstance(page.get("items"), list)
+            and page["items"] and isinstance(page["items"][0], dict)
+            and type(page["items"][0].get("index")) is int):
+        total, first = len(page["items"]), page["items"][0]["index"]
+
+        def shown(n: int) -> str:
+            return json_text(dict(page, items=page["items"][:n], next_offset=first + n))
+    else:
+        return clip_bytes(content, bound)
+    if len(shown(0).encode("utf-8")) > bound:
+        return clip_bytes(content, bound)
+    low, high = 0, total                              # shown(low) fits; the whole page does not
+    while high - low > 1:
+        middle = (low + high) // 2
+        if len(shown(middle).encode("utf-8")) <= bound:
+            low = middle
+        else:
+            high = middle
+    return shown(low)
+
+
 def fit_exchange(turns: list[dict], fits: Callable[[list[dict]], bool]) -> list[dict] | None:
     """The newest exchange (turns[0] is its assistant turn) shortened to fit instead of folded
     into a summary before the model has seen its results: first the reasoning kept with its
@@ -680,10 +720,11 @@ def fit_exchange(turns: list[dict], fits: Callable[[list[dict]], bool]) -> list[
         trace("context_fitted", part="reasoning", chars=len(reasoning))
         return [dict(head, reasoning=reasoning) if reasoning else head] + rest
     results = [i for i, m in enumerate(rest) if m["role"] == "tool" and m.get("content")]
+    names = {c["id"]: c["function"]["name"] for c in head.get("tool_calls") or []}
 
     def cut(bound: int) -> list[dict]:
-        return [head] + [dict(m, content=clip_bytes(m["content"], bound)) if i in results else m
-                         for i, m in enumerate(rest)]
+        return [head] + [dict(m, content=shorten_result(m["content"], names.get(m.get("tool_call_id")), bound))
+                         if i in results else m for i, m in enumerate(rest)]
 
     low, high = 0, max((len(rest[i]["content"].encode("utf-8")) for i in results), default=0)
     while high - low > 1:                             # the largest bound at which every result fits
@@ -1118,7 +1159,8 @@ def review(task: str, answer: str, effort: str) -> str:
         allowance = allowance * 4 // 5
         activity = evidence_brief(evidence, allowance)
     pages = room - (pinned(activity) - base)          # three reads' pages, their envelopes kept apart
-    evidence_token, page_token = REVIEW_EVIDENCE.set(evidence), EVIDENCE_PAGE.set((pages, max(512, pages // 3)))
+    third = max(512, min(MAX_TOOL_CHARS, pages // 3))
+    evidence_token, page_token = REVIEW_EVIDENCE.set(evidence), EVIDENCE_PAGE.set((pages, third))
     try:
         return run_agent(brief(activity), REVIEWER_SYSTEM, tools, label="reviewer", effort=effort)
     except ValueError as err:
@@ -1248,11 +1290,11 @@ def _run_agent(task: str, system: str, tool_names: list[str], label: str,
             turn["reasoning"] = reply.thought         # thoughts stay between tool calls
         turns.append(turn)
         run = lambda c: execute(c, allowed, seen)
-        others = [c for c in calls if c["name"] not in EVIDENCE_TOOLS]
+        thinks = [c for c in calls if c["name"] == "think"]
         own = prompt_size([{"role": "assistant", "content": text or None, "tool_calls": [
             {"id": c["id"], "type": "function", "function": {"name": c["name"], "arguments": c["arguments"]}}
-            for c in others]}] + [{"role": "tool", "tool_call_id": c["id"], "content": "noted"} for c in others], [])
-        share = EVIDENCE_TURN.set((len(calls) - len(others), own))
+            for c in thinks]}] + [{"role": "tool", "tool_call_id": c["id"], "content": "noted"} for c in thinks], [])
+        share = EVIDENCE_TURN.set((len(calls) - len(thinks), own))   # every other call takes a share
         try:                                          # a reviewer's reads split its turn's room
             if len(calls) > 1 and all(c["name"] in allowed and allowed[c["name"]].parallel
                                       for c in calls):
