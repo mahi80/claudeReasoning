@@ -44,6 +44,7 @@ THINKING_SCOPE = os.environ.get("LLM_THINKING_SCOPE", "step")      # step | task
 KEEP_REASONING = os.environ.get("LLM_KEEP_REASONING", "0") == "1"
 MAX_TOOL_CHARS = 6000   # tool output handed back to the model
 KEEP_RECENT = 8         # messages kept word for word when compacting
+SUMMARY_FLOOR = 1500    # bytes of the summary of earlier work kept when the newest exchange is shortened
 MCP_CONFIG = os.environ.get("AGENT_MCP_CONFIG", "")
 RUN_MAX_SECONDS = float(os.environ.get("AGENT_MAX_SECONDS", "900"))
 RUN_MAX_TOKENS = int(os.environ.get("AGENT_MAX_TOTAL_TOKENS", "100000"))
@@ -600,6 +601,8 @@ def clip_bytes(text: str, limit: int) -> str:
 
 
 def compact(turns: list[dict], summary: str, keep_recent: int = KEEP_RECENT) -> tuple[list[dict], str]:
+    if keep_recent:
+        keep_recent = max(keep_recent, last_exchange(turns))    # never split the newest exchange
     old = turns[:-keep_recent] if keep_recent else list(turns)
     recent = turns[-keep_recent:] if keep_recent else []
     while recent and recent[0]["role"] != "assistant":
@@ -692,13 +695,27 @@ def prepare_context(system: str, task: str, summary: str, turns: list[dict], pla
                 return messages, turns, summary
         else:
             newest = last_exchange(turns)
-            fitted = fit_exchange(turns, lambda t: size("", t) <= limit) if 0 < newest == len(turns) else None
+            fitted, kept = None, clip_bytes(summary, SUMMARY_FLOOR)
+            if 0 < newest == len(turns):
+                # Only the newest exchange is left: keep the tool results the model has not seen
+                # and at least the start of the summary of earlier work. Shorten the summary, and
+                # if need be the reasoning kept with the calls and then the results themselves,
+                # rather than fold them into the summary unseen.
+                fitted = fit_exchange(turns, lambda t: size(kept, t) <= limit)
+                if fitted is None and kept:
+                    kept = ""
+                    fitted = fit_exchange(turns, lambda t: size("", t) <= limit)
             if fitted is not None:
-                # Only the newest exchange is left: keep the tool results the model has not seen.
-                # Shorten the summary, and if need be the reasoning kept with the calls and then
-                # the results themselves, rather than fold them into the summary unseen.
-                while summary and size(summary, fitted) > limit:
-                    summary = clip_bytes(summary, len(summary.encode("utf-8")) // 2)
+                if size(summary, fitted) > limit:
+                    best, low, high = kept, len(kept.encode("utf-8")), len(summary.encode("utf-8"))
+                    while high - low > 1:             # the longest summary that still fits
+                        middle = (low + high) // 2
+                        candidate = clip_bytes(summary, middle)
+                        if size(candidate, fitted) <= limit:
+                            best, low = candidate, middle
+                        else:
+                            high = middle
+                    summary = best
                 return build_messages(system, task, summary, fitted, plan), fitted, summary
             reduced, summary = compact(turns, summary, newest if 0 < newest < len(turns) else 0)
         turns, first = reduced, False
@@ -1047,8 +1064,8 @@ def review(task: str, answer: str, effort: str) -> str:
 
     # Fit the brief and the evidence pages to the room this reviewer really has: its request
     # limit at this effort, minus its fixed prompt. The brief takes at most half of that room and
-    # three pages, with their calls and message envelopes, fit in the rest; compaction keeps the
-    # newest pages when more accumulate.
+    # three pages, with their calls and message envelopes, fit in the rest beside the start of
+    # the summary of pages already read; compaction keeps the newest pages when more accumulate.
     level = EFFORTS[effort]
     limit = CONTEXT_WINDOW - budgets(level)[0] - 4096
     system, schemas = f"{REVIEWER_SYSTEM}\n\n{GUIDANCE[level.name]}", [REGISTRY[n] for n in tools if n in REGISTRY]
@@ -1057,7 +1074,7 @@ def review(task: str, answer: str, effort: str) -> str:
         return prompt_size(build_messages(system, brief(activity), "", []), schemas)
 
     base = pinned("")
-    room = limit - base - 512 - page_overhead(3)        # the reviewer's own words, three page reads
+    room = limit - base - 512 - page_overhead(3) - SUMMARY_FLOOR   # own words, three reads, the summary
     allowance = max(0, min(MAX_TOOL_CHARS, room // 2))
     activity = evidence_brief(evidence, allowance)
     while allowance and pinned(activity) - base > room // 2:

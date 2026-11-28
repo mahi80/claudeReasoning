@@ -181,6 +181,36 @@ class ReviewEvidenceTests(unittest.TestCase):
                 self.assertTrue(all(page["content"] for page in pages))
                 self.assertLessEqual(size, limit)
 
+    def test_three_parallel_pages_fit_beside_the_summary_of_earlier_pages(self):
+        rows = [{"agent": "worker", "tool": "read_file", "arguments": json.dumps({"path": f"f{n}.txt"}),
+                 "result": f"record {n} " + "x" * 5900} for n in range(9)]
+        for effort in ("xhigh", "max"):
+            with self.subTest(effort=effort):
+                self.budget.observations = [dict(row) for row in rows]
+                requests, state = [], {"next": 0}
+
+                def model(messages, tools, max_tokens=4096, extras=None):
+                    if messages[0]["content"].startswith("Summarise this agent transcript"):
+                        return self.h.Reply("SUMMARY: " + "pages already read. " * 100, [])
+                    requests.append(messages)
+                    if state["next"] >= len(rows):
+                        return self.h.Reply("PASS", [])
+                    first = state["next"]
+                    state["next"] += 3
+                    return self.h.Reply("", [{"id": f"call_{n}", "name": "read_evidence",
+                                              "arguments": json.dumps({"index": n, "offset": 0})}
+                                             for n in range(first, first + 3)])
+                with patch.object(self.h, "call_model", side_effect=model):
+                    verdict = self.h.review("T" * 1000, "A" * 600, effort)
+                self.assertEqual(verdict, "PASS")
+                summarised = [m for m in requests if "[Summary of your earlier work]" in m[1]["content"]]
+                self.assertTrue(summarised)                   # earlier pages were folded at least once
+                for messages in summarised:
+                    pages = [m["content"] for m in messages if m["role"] == "tool"]
+                    self.assertEqual(len(pages), 3)
+                    self.assertTrue(all("[context clipped]" not in page for page in pages),
+                                    "pages were cut to make room for the summary")
+
     def test_kept_reasoning_is_shortened_before_a_page_is_folded(self):
         self.budget.observations = [{"agent": "worker", "tool": "read_file", "arguments": "{}",
                                      "result": "line of text\n" * 600}]
@@ -203,6 +233,11 @@ class ReviewEvidenceTests(unittest.TestCase):
                 self.assertTrue(all(messages[-1]["role"] == "tool" and "[context clipped]" not in messages[-1]["content"]
                                     for messages, _ in requests[1:]),
                                 "a page was folded or cut before the reviewer saw it")
+                carried = ["[Summary of your earlier work]\nSUMMARY: record 0" in messages[1]["content"]
+                           for messages, _ in requests]
+                first = carried.index(True) if True in carried else len(carried)
+                self.assertTrue(summaries and first < len(carried) and all(carried[first:]),
+                                "the summary of the pages already read was erased")
 
     def test_non_ascii_evidence_reaches_the_reviewer_as_text_escaped_once(self):
         self.budget.observations = [{"agent": "worker", "tool": "read_file", "arguments": '{"path": "笔记.txt"}',
@@ -216,6 +251,41 @@ class ReviewEvidenceTests(unittest.TestCase):
         with patch.object(self.h, "run_agent", return_value="PASS") as agent:
             self.h.review("review fixture", "answer", "xhigh")
         self.assertIn("中文证据", agent.call_args.args[0])
+
+    def test_summary_of_earlier_work_survives_shortening_the_newest_exchange(self):
+        calls = [{"id": f"c{n}", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}
+                 for n in range(5)]
+        turns = [{"role": "assistant", "content": None, "tool_calls": calls}]
+        turns += [{"role": "tool", "tool_call_id": f"c{n}", "content": f"result {n} " + "x" * 5990}
+                  for n in range(5)]
+        earlier = "EARLIER: pytest skipped test_unicode. " * 60
+        with patch.object(self.h, "CONTEXT_WINDOW", 16384), patch.object(
+                self.h, "call_model", side_effect=AssertionError("the newest results must not be folded")):
+            messages, kept, summary = self.h.prepare_context("system", "task", earlier, turns, "", [], 2048, 100000)
+        self.assertTrue(summary.startswith("EARLIER: pytest skipped test_unicode."))
+        self.assertGreaterEqual(len(summary.encode("utf-8")), 1400)
+        self.assertIn("EARLIER: pytest skipped test_unicode.", messages[1]["content"])
+        self.assertEqual(len([m for m in messages if m["role"] == "tool"]), 5)
+        self.assertLessEqual(self.h.prompt_size(messages, []), 16384 - 2048 - 4096)
+
+    def test_a_turn_with_many_parallel_results_is_kept_whole_when_it_fits(self):
+        older = []
+        for n in range(6):
+            older += [{"role": "assistant", "content": None, "tool_calls": [
+                          {"id": f"o{n}", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}]},
+                      {"role": "tool", "tool_call_id": f"o{n}", "content": f"older {n} " + "y" * 3000}]
+        calls = [{"id": f"c{n}", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}
+                 for n in range(10)]
+        newest = [{"role": "assistant", "content": None, "tool_calls": calls}]
+        newest += [{"role": "tool", "tool_call_id": f"c{n}", "content": f"result {n} " + "x" * 1500}
+                   for n in range(10)]
+        with patch.object(self.h, "CONTEXT_WINDOW", 32768), patch.object(
+                self.h, "call_model", return_value=self.h.Reply("SUMMARY: the older reads.", [])):
+            messages, kept, summary = self.h.prepare_context("system", "task", "", older + newest, "", [], 4096, 100000)
+        results = [m for m in messages if m["role"] == "tool"]
+        self.assertEqual([m["tool_call_id"] for m in results], [f"c{n}" for n in range(10)])
+        self.assertTrue(all("[context clipped]" not in m["content"] for m in results))
+        self.assertEqual(summary, "SUMMARY: the older reads.")
 
     def test_newest_results_too_big_together_are_shortened_not_folded(self):
         calls = [{"id": f"c{n}", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}
