@@ -210,6 +210,34 @@ export RUNPOD_API_KEY=<runpod key>
 uvicorn server:app --app-dir app --host 127.0.0.1 --port 8080
 ```
 
+### Cancel and resume tasks
+
+Every chat or coding task is saved as a record under `AGENT_TASKS`. Each record holds
+the owner, the task text, the effort, the status, the attempt count, the answer, the
+check results, the review and the tokens used. In the chat UI:
+
+- An active task has a **Cancel** button. Cancelling stops the task at the next step
+  boundary or approval, and records it as cancelled.
+- A stopped, cancelled, interrupted or failed task has a **Resume** button.
+- The page lists your last ten tasks after a reload. Other users cannot see them, or
+  cancel or resume them.
+- When the server restarts, tasks that were still queued or running are marked
+  interrupted.
+
+In the terminal:
+
+```bash
+python harness/code_cli.py --run-id fix-login "Fix the login redirect and add a test"
+python harness/code_cli.py --tasks                            # id, status, attempt, effort, time, task
+python harness/code_cli.py --resume --run-id fix-login        # same text and effort, next attempt
+python harness/code_cli.py --resume --force --run-id fix-login  # only if the earlier process crashed
+```
+
+Ctrl+C records the task as interrupted and prints the resume command. A resume
+continues from the last completed step, and it starts fresh time and token budgets.
+Checks and the independent review run again before a task can be accepted. Accepted and
+rejected tasks cannot be resumed; start a new task instead.
+
 ### Configure MCP capabilities
 
 MCP is opt-in: only an operator-controlled JSON configuration can launch servers or
@@ -374,6 +402,7 @@ that GPU, so it cannot decide its own start.
 | `AGENT_SKILLS` | `skills` | Folder of `<name>/SKILL.md` |
 | `AGENT_TRACE` | `trace.jsonl` | One JSON line per model call and tool call |
 | `AGENT_CHECKPOINTS` | `checkpoints` | Saved state for `--resume` |
+| `AGENT_TASKS` | `checkpoints/tasks` | Task records for cancel and resume; must be outside the workspace |
 | `AGENT_MAX_STEPS` | `0` | Lowers the step cap for every effort level; `0` keeps each level's own cap |
 | `AGENT_CONTEXT_BUDGET` | `24000` | Soft message-size estimate for compaction; the context-window preflight also includes schemas |
 | `AGENT_MCP_CONFIG` | unset | Operator-controlled JSON file of approved servers and tool allowlists |
@@ -449,6 +478,9 @@ stop the GPU or cap rental spending: export results and stop the pod yourself.
   a separate disposable pod or VM that holds no credentials.
 - **The chat UI has no login** and all runs share one workspace. Keep it on localhost or
   put it behind your own authentication, and give each session its own sandbox.
+- **Cancel is not instant.** A model call, check or pod start already in progress finishes
+  before the task stops, and file edits made before the cancel stay in the workspace.
+  Inspect those edits before you resume.
 - **vLLM's API key does not protect every endpoint** (only `/v1`, `/v2` and `/inference`).
   For sensitive data, do not expose port 8000 through the public proxy.
 - **Model cards overstate tool-calling reliability.** Choose a model from your own eval

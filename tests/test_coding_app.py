@@ -179,6 +179,94 @@ class CodingAppTests(unittest.TestCase):
         self.assertNotIn("test-key", lines)
         self.assertNotIn("fixture-token", json.dumps(s.EXTRA_TOOLS))
 
+    def test_cancel_during_approval_then_resume_reaches_the_same_verified_result(self):
+        before = len(mock_integrations.CALLS)
+        replies = []
+        def cancel(kind, text):
+            if kind == "approval" and "hx-post" in text:
+                replies.append(HTTP.post(BASE + f"/runs/{run}/cancel").text)
+        with patch.object(s.h, "AUTO_APPROVE", True):
+            run, fragment = post("[scenario:coding] HTTP connectors cancel and resume")
+            self.assertIn(f'hx-post="/runs/{run}/cancel"', fragment)
+            rows = events(run, cancel)
+        self.assertEqual(replies, ["Cancelling after the current step"])
+        self.assertTrue(answer(rows).startswith("Cancelled"), answer(rows))
+        self.assertIn(f'hx-post="/runs/{run}/resume"', dict(rows)["control"])
+        record = s.TASKS.get(run)
+        self.assertEqual((record["status"], record["attempts"], record["cancel_requested"]), ("cancelled", 1, True))
+        self.assertEqual(sum(call["method"] != "GET" for call in mock_integrations.CALLS[before:]), 0)
+        self.assertEqual(HTTP.post(BASE + f"/runs/{run}/cancel").status_code, 409)
+
+        def allow(kind, text):
+            if kind == "approval" and "hx-post" in text:
+                target = re.search(r'hx-post="([^"]+/allow)"', text).group(1)
+                replies.append(HTTP.post(BASE + target).text)
+        with patch.object(s.h, "AUTO_APPROVE", True):
+            resumed = HTTP.post(BASE + f"/runs/{run}/resume")
+            self.assertEqual(resumed.status_code, 200, resumed.text)
+            self.assertIn(f'sse-connect="/runs/{run}/events"', resumed.text)
+            self.assertIn("Resume (attempt 2)", resumed.text)
+            rows = events(run, allow)
+        self.assertTrue(answer(rows).startswith("Accepted"), answer(rows))
+        self.assertEqual(replies[-1], "Approved")
+        self.assertEqual(sum(call["method"] != "GET" for call in mock_integrations.CALLS[before:]), 1)
+        record = s.TASKS.get(run)
+        self.assertEqual((record["status"], record["attempts"], record["review"]), ("accepted", 2, "PASS"))
+        self.assertGreater(record["tokens"], 0)
+        trace = [json.loads(line) for line in (FIXTURE.state / "trace.jsonl").read_text().splitlines()]
+        self.assertTrue(any(row["event"] == "resume" and row["run"] == run and row["turns"] > 0 for row in trace))
+        self.assertEqual(HTTP.post(BASE + f"/runs/{run}/resume").status_code, 409)
+        self.assertNotIn(f'/runs/{run}/resume"', dict(rows)["control"])
+
+    def test_cancel_while_queued_never_starts_the_task(self):
+        with patch.object(s.coding, "run") as coding_run:
+            s.WORKSPACE_LOCK.acquire()
+            try:
+                run, _ = post("[scenario:coding] queued cancel")
+                queued = s.RUNS[run]
+                with queued.changed:
+                    self.assertTrue(queued.changed.wait_for(
+                        lambda: ("status", "Waiting for the shared workspace") in queued.events, timeout=5))
+                self.assertEqual(s.TASKS.get(run)["status"], "queued")
+                self.assertEqual(HTTP.post(BASE + f"/runs/{run}/cancel").status_code, 200)
+                rows = events(run)
+            finally:
+                s.WORKSPACE_LOCK.release()
+        coding_run.assert_not_called()
+        self.assertTrue(answer(rows).startswith("Cancelled"))
+        self.assertEqual(s.TASKS.get(run)["status"], "cancelled")
+
+    def test_restart_marks_tasks_interrupted_and_they_resume_from_the_page(self):
+        owner = {"tenant": "fixture-team", "user": "alice"}
+        s.TASKS.create("restarted01", owner, "server", "coding", "high", "[scenario:coding] HTTP after restart")
+        s.TASKS.update("restarted01", status="running")
+        self.assertIn("restarted01", s.TASKS.recover("server"))
+        page = HTTP.get(BASE + "/").text
+        self.assertIn("Interrupted &middot; attempt 1", page)
+        self.assertIn('hx-post="/runs/restarted01/resume"', page)
+        bob = httpx.Client(headers={"Authorization": "Bearer " + FIXTURE.other_token})
+        try:
+            self.assertNotIn("restarted01", bob.get(BASE + "/").text)
+            self.assertEqual(bob.post(BASE + "/runs/restarted01/resume").status_code, 404)
+            self.assertEqual(s.TASKS.get("restarted01")["status"], "interrupted")
+            self.assertEqual(HTTP.post(BASE + "/runs/restarted01/resume").status_code, 200)
+            rows = events("restarted01")
+            self.assertEqual(bob.post(BASE + "/runs/restarted01/cancel").status_code, 404)
+        finally:
+            bob.close()
+        self.assertTrue(answer(rows).startswith("Accepted"), answer(rows))
+        self.assertEqual(s.TASKS.get("restarted01")["attempts"], 2)
+        page = HTTP.get(BASE + "/").text
+        self.assertIn("Accepted &middot; attempt 2", page)
+
+    def test_unknown_and_foreign_tasks_cannot_be_cancelled_or_resumed(self):
+        for path in ("/runs/missing/cancel", "/runs/missing/resume", "/runs/..%2Fx/resume"):
+            self.assertEqual(HTTP.post(BASE + path).status_code, 404, path)
+        s.TASKS.create("cliowned01", {"tenant": "fixture-team", "user": "alice"}, "cli", "coding", "high", "terminal task")
+        s.TASKS.update("cliowned01", status="stopped")
+        self.assertEqual(HTTP.post(BASE + "/runs/cliowned01/resume").status_code, 404)
+        self.assertEqual(s.TASKS.get("cliowned01")["status"], "stopped")
+
 
 if __name__ == "__main__":
     try:

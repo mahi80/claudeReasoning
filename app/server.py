@@ -29,6 +29,7 @@ import pod_manager  # noqa: E402
 import coding  # noqa: E402
 import delivery_tools  # noqa: E402
 import integrations  # noqa: E402
+import task_store  # noqa: E402
 
 INTEGRATIONS_CONFIG = os.environ.get("AGENT_INTEGRATIONS_CONFIG", "")
 CODING_CONFIG = os.environ.get("AGENT_DELIVERY_CONFIG", "")
@@ -42,11 +43,15 @@ EFFORT_LABELS = {"low": "Low", "medium": "Medium", "high": "High", "xhigh": "Ext
 Level = Literal["low", "medium", "high", "xhigh", "max"]
 
 TOOLS = list(h.ORCHESTRATOR_TOOLS)
+TASKS = task_store.from_env(h.WORKSPACE, h.CHECKPOINT_DIR)
+CANCELLED = "Cancelled at your request. Resume continues from the last saved step."
+HISTORY = 10
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     try:
+        TASKS.recover("server")
         ACCESS.configure(os.environ.get("AGENT_CHAT_AUTH_CONFIG", ""), h.WORKSPACE)
         if CODING_CONFIG:
             coding.configure(CODING_CONFIG)
@@ -137,9 +142,11 @@ def logout(request: Request):
 class Run:
     """One user request: its event log and at most one pending approval."""
 
-    def __init__(self, owner: Principal) -> None:
+    def __init__(self, owner: Principal, run_id: str = "") -> None:
         self.owner = owner
-        self.id = uuid.uuid4().hex[:12]
+        self.id = run_id or uuid.uuid4().hex[:12]
+        self.cancel_requested = threading.Event()
+        self.budget: h.RunBudget | None = None
         self.events: list[tuple[str, str]] = []      # (event name, HTML fragment)
         self.changed = threading.Condition()
         self.finished = False
@@ -189,6 +196,31 @@ class Run:
             self.emit("approval", "<span></span>")
             self.approval_lock.release()
 
+    def cancel(self) -> None:
+        """Stop at the next budget check; an in-flight model call or check finishes first."""
+        with self.changed:
+            self.cancel_requested.set()
+            budget = self.budget
+        if budget is not None:
+            with budget.lock:
+                budget.stopped = budget.stopped or "cancellation request"
+        # Wake the approval only after the stop is visible, so it is not recorded as a denial.
+        with self.changed:
+            if self.pending_approval:
+                self.decision = False
+                self.pending_approval = None
+                self.answered.set()
+
+
+def control(run_id: str, status: str) -> str:
+    if status in task_store.ACTIVE:
+        return (f'<button hx-post="/runs/{run_id}/cancel" hx-target="closest .control" '
+                'hx-swap="innerHTML">Cancel</button>')
+    if status in task_store.RESUMABLE:
+        return (f'<button hx-post="/runs/{run_id}/resume" hx-target="#messages" '
+                'hx-swap="beforeend">Resume</button>')
+    return ""
+
 
 def current_run() -> Run | None:
     return RUNS.get(h.RUN_ID.get())
@@ -227,40 +259,62 @@ h.LISTENERS.append(on_trace)
 h.ask_operator = lambda name, args: bool(current_run() and current_run().ask(name, args))
 
 
-def work(run: Run, message: str, effort: str, mode: str = "chat") -> None:
+def work(run: Run, message: str, effort: str, mode: str = "chat", resume: bool = False) -> None:
     h.RUN_ID.set(run.id)
     locked = False
+    status, answer, checks, review = "failed", "", [], ""
     try:
         if CODING_CONFIG:
             locked = WORKSPACE_LOCK.acquire(blocking=False)
             if not locked:
                 run.emit("status", "Waiting for the shared workspace")
-                WORKSPACE_LOCK.acquire()
-                locked = True
-        pod_manager.ensure_ready(lambda text: run.emit("status", html.escape(text)))
-        run.emit("status", f"Working at {EFFORT_LABELS[effort].lower()} effort")
-        if mode == "coding":
-            result = coding.run(message, effort=effort, extra_tools=tuple(EXTRA_TOOLS))
-            answer = f"{result.status.capitalize()}\n\n{result.answer}"
-            if result.checks:
-                answer += "\n\nRequired checks:\n" + "\n".join(
-                    f"{row['name']}: {'passed' if row['exit'] == 0 else 'did not pass'} "
-                    f"(exit={row['exit']}, {row['seconds']}s)" for row in result.checks)
-            if result.review:
-                answer += "\n\nIndependent review:\n" + h.clip(result.review, 2000)
+                while not run.cancel_requested.is_set() and not locked:
+                    locked = WORKSPACE_LOCK.acquire(timeout=0.2)
+        if not run.cancel_requested.is_set():
+            TASKS.update(run.id, status="running")
+            pod_manager.ensure_ready(lambda text: run.emit("status", html.escape(text)))
+        budget = h.RunBudget(h.EFFORTS[effort])
+        with run.changed:
+            run.budget = budget
+            cancelled = run.cancel_requested.is_set()
+        h.BUDGET.set(budget)
+        if cancelled:
+            status, answer = "cancelled", CANCELLED
         else:
-            answer = h.run_agent(message, h.orchestrator_system(), TOOLS, effort=effort)
-        run.emit("answer", html.escape(answer).replace("\n", "<br>"))
+            run.emit("status", f"Working at {EFFORT_LABELS[effort].lower()} effort")
+            if mode == "coding":
+                result = coding.run(message, effort=effort, resume=resume, extra_tools=tuple(EXTRA_TOOLS))
+                status, answer, checks, review = result.status, result.answer, result.checks, result.review
+            else:
+                answer = h.run_agent(message, h.orchestrator_system(), TOOLS, effort=effort, resume=resume)
+                status = "stopped" if h.stopped(answer) else "finished"
+            if status == "stopped" and run.cancel_requested.is_set():
+                status, answer = "cancelled", CANCELLED
+        text = answer if mode == "chat" and status != "cancelled" else f"{status.capitalize()}\n\n{answer}"
+        if checks:
+            text += "\n\nRequired checks:\n" + "\n".join(
+                f"{row['name']}: {'passed' if row['exit'] == 0 else 'did not pass'} "
+                f"(exit={row['exit']}, {row['seconds']}s)" for row in checks)
+        if review:
+            text += "\n\nIndependent review:\n" + h.clip(review, 2000)
+        run.emit("answer", html.escape(text).replace("\n", "<br>"))
     except Exception as err:
         detail = type(err).__name__ if mode == "coding" else f"{type(err).__name__}: {err}"
-        run.emit("answer", f'<span class="error">Run failed. {html.escape(detail)}</span>')
+        status, answer = "failed", f"Run failed. {detail}"
+        run.emit("answer", f'<span class="error">{html.escape(answer)}</span>')
     finally:
         if locked:
             WORKSPACE_LOCK.release()
         pod_manager.touch()
-        run.emit("status", "<span></span>")
-        run.emit("approval", "<span></span>")
-        run.emit("done", "ok", last=True)
+        try:
+            budget = h.BUDGET.get()
+            TASKS.update(run.id, status=status, answer=answer, checks=checks, review=review,
+                         tokens=budget.tokens if budget else 0)
+        finally:
+            run.emit("status", "<span></span>")
+            run.emit("approval", "<span></span>")
+            run.emit("control", control(run.id, status))
+            run.emit("done", "ok", last=True)
 
 
 def active_runs() -> int:
@@ -289,6 +343,8 @@ PAGE = """<!doctype html>
                       margin-bottom: 8px; }
   .approval:not(:empty) { margin-top: 6px; }
   .approval button { margin-right: 8px; padding: 6px 14px; }
+  .control:not(:empty) { margin-top: 6px; font-size: 14px; color: #5b6573; }
+  .control button { padding: 6px 14px; font-size: 14px; background: #5b6573; }
   .error { color: #a12626; }
   .session { padding: 0; justify-content: space-between; }
   .mode { display: flex; gap: 16px; }
@@ -328,7 +384,37 @@ def index(request: Request) -> str:
     if CODING_CONFIG:
         page = page.replace('value="medium" selected', 'value="medium"').replace(
             'value="high"', 'value="high" selected')
-    return page
+    history = []
+    for record in sorted(TASKS.list(owner_of(principal), "server", limit=HISTORY), key=lambda row: row["created"]):
+        run = RUNS.get(record["id"])
+        if record["status"] in task_store.ACTIVE and run is not None and not run.finished:
+            history.append(bubbles(record["id"], record["task"], record["status"]))
+        else:
+            history.append(f'<div class="msg user">{html.escape(record["task"])}</div>'
+                           f'<div class="msg agent"><div class="status">{html.escape(record["status"].capitalize())}'
+                           f' &middot; attempt {record["attempts"]}</div>'
+                           f'<div class="answer">{html.escape(record["answer"]).replace(chr(10), "<br>")}</div>'
+                           f'<div class="control">{control(record["id"], record["status"])}</div></div>')
+    return page.replace('<div id="messages"></div>', f'<div id="messages">{"".join(history)}</div>')
+
+
+def owner_of(principal: Principal) -> dict:
+    return {"tenant": principal.tenant, "user": principal.user}
+
+
+def bubbles(run_id: str, message: str, status: str = "queued") -> str:
+    return (f'<div class="msg user">{html.escape(message)}</div>'
+            f'<div class="msg agent" sse-connect="/runs/{run_id}/events" sse-close="done">'
+            '<div class="plan" sse-swap="plan"></div>'
+            f'<div class="status" sse-swap="status">{status.capitalize()}</div>'
+            '<div class="approval" sse-swap="approval"></div>'
+            '<div class="answer" sse-swap="answer"></div>'
+            f'<div class="control" sse-swap="control">{control(run_id, status)}</div></div>')
+
+
+def start(run: Run, message: str, effort: str, mode: str, resume: bool = False) -> None:
+    RUNS[run.id] = run
+    threading.Thread(target=work, args=(run, message, effort, mode, resume), daemon=True).start()
 
 
 @app.post("/chat", response_class=HTMLResponse)
@@ -339,14 +425,45 @@ def chat(request: Request, message: str = Form(...), effort: Level = Form("mediu
     if mode == "coding" and not CODING_CONFIG:
         raise HTTPException(503, "Coding requires operator-configured checks")
     run = Run(request.state.credentials[0])
-    RUNS[run.id] = run
-    threading.Thread(target=work, args=(run, message, effort, mode), daemon=True).start()
-    return (f'<div class="msg user">{html.escape(message)}</div>'
-            f'<div class="msg agent" sse-connect="/runs/{run.id}/events" sse-close="done">'
-            '<div class="plan" sse-swap="plan"></div>'
-            '<div class="status" sse-swap="status">Queued</div>'
-            '<div class="approval" sse-swap="approval"></div>'
-            '<div class="answer" sse-swap="answer"></div></div>')
+    TASKS.create(run.id, owner_of(run.owner), "server", mode, effort, message)
+    start(run, message, effort, mode)
+    return bubbles(run.id, message)
+
+
+def owned_record(request: Request, run_id: str) -> dict:
+    try:
+        record = TASKS.get(run_id)
+    except task_store.TaskError:
+        record = None
+    if (record is None or record["runner"] != "server"
+            or record["owner"] != owner_of(request.state.credentials[0])):
+        raise HTTPException(404, "unknown run")
+    return record
+
+
+@app.post("/runs/{run_id}/cancel", response_class=HTMLResponse)
+def cancel(request: Request, run_id: str) -> str:
+    owned_record(request, run_id)
+    run = RUNS.get(run_id)
+    if run is None or run.finished:
+        raise HTTPException(409, "the task is not running")
+    run.cancel()
+    TASKS.update(run_id, cancel_requested=True)
+    return "Cancelling after the current step"
+
+
+@app.post("/runs/{run_id}/resume", response_class=HTMLResponse)
+def resume(request: Request, run_id: str) -> str:
+    record = owned_record(request, run_id)
+    if record["mode"] == "coding" and not CODING_CONFIG:
+        raise HTTPException(503, "Coding requires operator-configured checks")
+    try:
+        record = TASKS.claim_resume(run_id)
+    except task_store.TaskError as err:
+        raise HTTPException(409, str(err)) from None
+    run = Run(request.state.credentials[0], run_id)
+    start(run, record["task"], record["effort"], record["mode"], resume=True)
+    return bubbles(run_id, f"Resume (attempt {record['attempts']}): {record['task']}")
 
 
 def owned_run(request: Request, run_id: str) -> Run:
