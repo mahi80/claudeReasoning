@@ -187,7 +187,7 @@ class CheckpointTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "evidence.*record"):
                     self.h.load_checkpoint(self.task)
 
-    def test_uncommitted_crash_tail_is_preserved_but_not_resumed(self):
+    def test_uncommitted_crash_tail_is_not_resumed_and_is_removed_once_replaced(self):
         self.budget.observations = [dict(self.row)]
         original = self.save()
         with self.journal(original).open("ab") as stream:
@@ -197,10 +197,39 @@ class CheckpointTests(unittest.TestCase):
         self.h.load_checkpoint(self.task)
         self.assertEqual(budget.observations, [self.row])
         budget.observations.append(dict(self.row))
+        self.assertEqual(self.journal(original).read_bytes(), original_bytes)   # untouched until replaced
         final = self.save()
         self.assertNotEqual(original["evidence"]["journal"], final["evidence"]["journal"])
-        self.assertEqual(self.journal(original).read_bytes(), original_bytes)
+        self.assertFalse(self.journal(original).exists())
         self.assertEqual(self.inspect(final), [self.row, self.row])
+
+    def test_a_new_run_of_the_same_task_leaves_one_journal(self):
+        self.budget.observations = [dict(self.row)]
+        first = self.save()
+        budget = self.fresh_budget()
+        budget.observations = [dict(self.row), dict(self.row)]
+        second = self.save()
+        journals = sorted(p.name for p in self.h.CHECKPOINT_DIR.glob("*.evidence.jsonl"))
+        self.assertEqual(journals, [self.journal(second).name])
+        self.assertNotEqual(first["evidence"]["journal"], second["evidence"]["journal"])
+        self.assertEqual(self.inspect(second), [self.row, self.row])
+
+    def test_escalation_never_resumes_a_checkpoint_this_run_did_not_write(self):
+        for leftover in ({"task": self.task, "summary": "", "turns": [], "observations": []},   # format 1
+                         None):                                                              # format 2
+            with self.subTest(format=1 if leftover else 2):
+                if leftover:
+                    self.h.checkpoint_file(self.task).parent.mkdir(parents=True, exist_ok=True)
+                    self.h.checkpoint_file(self.task).write_text(json.dumps(leftover), encoding="utf-8")
+                else:
+                    self.budget.observations = [self.row | {"result": "an earlier process's evidence"}]
+                    self.save()
+                budget = self.fresh_budget()
+                replies = [self.h.Reply("", []), self.h.Reply("done", [])]     # low stalls before any tool
+                with patch.object(self.h, "MAX_STEPS", 1), patch.object(self.h, "call_model", side_effect=replies):
+                    result = self.h.run_escalating(self.task, "fixture", ["read_file"], start="low", stop="medium")
+                self.assertEqual(result, "done")
+                self.assertEqual(budget.observations, [])
 
     def test_checkpoint_publish_failure_preserves_previous_committed_prefix(self):
         self.budget.observations = [dict(self.row)]

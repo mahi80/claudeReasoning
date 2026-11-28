@@ -869,10 +869,10 @@ try:
               header["indexed"] and header["total_records"] == len(long_activity)
               and out == "DONE: sum=5" and [e["passed"] for e in kinds(evs, "review")] == [True], out)
         pages = [e for e in kinds(evs, "tool") if e["tool"] == "read_evidence"]
-        check("reviewer retrieves multiple bounded pages without polluting retained activity",
-              len(pages) >= 4 and all(e["agent"] == "reviewer" for e in pages)
-              and all(row["tool"] not in {"list_evidence", "read_evidence"}
-                      for row in long_activity))
+        check("reviewer retrieves bounded pages, each close to the tool limit but within it",
+              len(pages) >= 2 and all(e["agent"] == "reviewer" for e in pages)
+              and all(e["chars"] <= h.MAX_TOOL_CHARS for e in pages)
+              and max(e["chars"] for e in pages) > 0.9 * h.MAX_TOOL_CHARS, str([e["chars"] for e in pages]))
         check("paged reviewers retain read-only scopes and shared model accounting",
               all(offered(r) == {"read_file", "list_dir", "think", "list_evidence", "read_evidence"}
                   for r in reviewers)
@@ -888,7 +888,12 @@ try:
         budget = h.BUDGET.set(h.RunBudget(h.EFFORTS["xhigh"]))
         scope = h.TOOL_SCOPE.set(tuple(ALL + names))
         try:
-            h.BUDGET.get().observations = long_activity
+            h.BUDGET.get().observations = list(long_activity)
+            paged = h.review(long_task, "DONE: sum=5", "xhigh")
+            check("a paging review leaves the run's retained observations exactly as they were",
+                  paged.startswith("PASS") and h.BUDGET.get().observations == long_activity
+                  and all(row["tool"] not in {"list_evidence", "read_evidence"}
+                          for row in h.BUDGET.get().observations), paged)
             with patch.object(h, "MAX_STEPS", 1):
                 verdict = h.review(long_task, "DONE: sum=5", "xhigh")
             check("a reviewer that exhausts its step budget while paging cannot return PASS",

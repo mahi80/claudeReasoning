@@ -45,15 +45,60 @@ class ReviewEvidenceTests(unittest.TestCase):
         token = self.h.REVIEW_EVIDENCE.set(tuple(dict(row) for row in self.budget.observations))
         self.addCleanup(self.h.REVIEW_EVIDENCE.reset, token)
 
-    def test_long_review_uses_metadata_instead_of_clipping(self):
+    def test_long_review_lists_every_record_within_the_bound(self):
         with patch.object(self.h, "run_agent", return_value="PASS") as agent:
             self.assertEqual(self.h.review("review fixture", "answer", "xhigh"), "PASS")
         brief, system, tools = agent.call_args.args[:3]
-        metadata = json.loads(brief.split("\n\n[Runtime-observed tool activity]\n", 1)[1])
+        activity = brief.split("\n\n[Runtime-observed tool activity]\n", 1)[1]
+        metadata = json.loads(activity)
         self.assertEqual(metadata["total_records"], 45)
-        self.assertLess(len(brief.encode("utf-8")), 6000)
+        self.assertTrue(metadata["indexed"])
+        self.assertLessEqual(len(activity.encode("utf-8")), self.h.MAX_TOOL_CHARS)
+        self.assertEqual([item["index"] for item in metadata["items"]], list(range(45)))
+        self.assertTrue(all(item["result_chars"] == 320 and item["tool"] == "read_file"
+                            for item in metadata["items"]))
         self.assertEqual(set(tools), {"read_file", "list_dir", "think", "list_evidence", "read_evidence"})
         self.assertIn("retained", system)
+
+    def test_brief_keeps_small_records_whole_and_shortens_only_the_large_one(self):
+        self.budget.observations = [
+            {"agent": "main", "tool": "load_skill", "arguments": '{"name":"arithmetic"}',
+             "result": "Use demo__add for sums. " * 900},
+            {"agent": "worker", "tool": "demo__add", "arguments": '{"a":2,"b":3}', "result": "5"},
+            {"agent": "worker", "tool": "write_file", "arguments": '{"path":"report.txt"}',
+             "result": "wrote 5 characters to report.txt"}]
+        with patch.object(self.h, "run_agent", return_value="PASS") as agent:
+            self.h.review("review fixture", "answer", "xhigh")
+        activity = agent.call_args.args[0].split("\n\n[Runtime-observed tool activity]\n", 1)[1]
+        items = json.loads(activity)["items"]
+        self.assertLessEqual(len(activity.encode("utf-8")), self.h.MAX_TOOL_CHARS)
+        self.assertEqual((items[1]["arguments"], items[1]["result"]), ('{"a":2,"b":3}', "5"))
+        self.assertEqual(items[2]["result"], "wrote 5 characters to report.txt")
+        self.assertEqual(items[0]["result_chars"], len(self.budget.observations[0]["result"]))
+        self.assertIn("characters clipped", items[0]["result"])
+
+    def test_record_pages_fill_the_tool_limit(self):
+        self.budget.observations[0]["result"] = "Use demo__add for sums. " * 900     # 21,600 characters
+        self.enable_evidence()
+        offset, pages = 0, []
+        while offset is not None:
+            text = self.h.read_evidence(0, offset)
+            pages.append(len(text.encode("utf-8")))
+            offset = json.loads(text)["next_offset"]
+        self.assertLessEqual(max(pages), self.h.MAX_TOOL_CHARS)
+        self.assertLessEqual(len(pages), 5)
+        self.assertTrue(all(size > 0.9 * self.h.MAX_TOOL_CHARS for size in pages[:-1]))
+
+    def test_index_entries_say_enough_to_choose_a_record(self):
+        self.budget.observations[3] = {"agent": "worker", "tool": "run_shell",
+                                       "arguments": json.dumps({"command": "pytest"}),
+                                       "result": "DENIED: the operator did not approve this action."}
+        self.enable_evidence()
+        items = {item["index"]: item for item in json.loads(self.h.list_evidence(0))["items"]}
+        self.assertEqual(items[3]["arguments"], '{"command": "pytest"}')
+        self.assertTrue(items[3]["failed"])
+        self.assertFalse(items[0]["failed"])
+        self.assertEqual(items[0]["result_chars"], 320)
 
     def test_small_review_keeps_complete_inline_evidence(self):
         self.budget.observations = self.budget.observations[:1]
