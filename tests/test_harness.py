@@ -869,10 +869,12 @@ try:
               header["indexed"] and header["total_records"] == len(long_activity)
               and out == "DONE: sum=5" and [e["passed"] for e in kinds(evs, "review")] == [True], out)
         pages = [e for e in kinds(evs, "tool") if e["tool"] == "read_evidence"]
-        check("reviewer retrieves bounded pages, each close to the tool limit but within it",
+        page_results = {r["messages"][-1]["content"] for r in reviewers if r["messages"][-1]["role"] == "tool"}
+        check("reviewer retrieves bounded pages, and every page reaches its next request",
               len(pages) >= 2 and all(e["agent"] == "reviewer" for e in pages)
               and all(e["chars"] <= h.MAX_TOOL_CHARS for e in pages)
-              and max(e["chars"] for e in pages) > 0.9 * h.MAX_TOOL_CHARS, str([e["chars"] for e in pages]))
+              and sum(1 for text in page_results if '"total_chars"' in text) == len(pages),
+              str([e["chars"] for e in pages]))
         check("paged reviewers retain read-only scopes and shared model accounting",
               all(offered(r) == {"read_file", "list_dir", "think", "list_evidence", "read_evidence"}
                   for r in reviewers)

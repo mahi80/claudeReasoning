@@ -89,6 +89,71 @@ class ReviewEvidenceTests(unittest.TestCase):
         self.assertLessEqual(len(pages), 5)
         self.assertTrue(all(size > 0.9 * self.h.MAX_TOOL_CHARS for size in pages[:-1]))
 
+    def paging_reviewer(self, requests, summaries):
+        """A model that pages through record 0 and passes once it has read every page."""
+        def model(messages, tools, max_tokens=4096, extras=None):
+            if messages[0]["content"].startswith("Summarise this agent transcript"):
+                summaries.append(len(messages[0]["content"]))
+                return self.h.Reply("SUMMARY: record 0 is being read page by page.", [])
+            requests.append((messages, self.h.prompt_size(messages, tools)))
+            last = messages[-1]
+            offset = 0
+            if last["role"] == "tool":
+                offset = json.loads(last["content"])["next_offset"]
+                if offset is None:
+                    return self.h.Reply("PASS", [])
+            call = {"id": f"page{len(requests)}", "name": "read_evidence",
+                    "arguments": json.dumps({"index": 0, "offset": offset})}
+            return self.h.Reply("", [call])
+        return model
+
+    def test_every_page_reaches_the_reviewer_at_xhigh_and_max(self):
+        rows = [{"agent": "main", "tool": "load_skill", "arguments": '{"name":"arithmetic"}',
+                 "result": "Use demo__add for every sum. " * 700}]
+        rows += [{"agent": "worker", "tool": "read_file", "arguments": json.dumps({"path": f"f{n}.txt"}),
+                  "result": "line of text\n" * 150} for n in range(60)]
+        for effort in ("xhigh", "max"):
+            with self.subTest(effort=effort):
+                self.budget.observations = [dict(row) for row in rows]
+                requests, summaries = [], []
+                with patch.object(self.h, "call_model", side_effect=self.paging_reviewer(requests, summaries)):
+                    verdict = self.h.review("T" * 1000, "A" * 600, effort)
+                limit = self.h.CONTEXT_WINDOW - self.h.budgets(self.h.EFFORTS[effort])[0] - 4096
+                self.assertEqual(verdict, "PASS")
+                self.assertGreater(len(requests), 3)
+                self.assertTrue(all(size <= limit for _, size in requests))
+                self.assertTrue(all(messages[-1]["role"] == "tool" for messages, _ in requests[1:]),
+                                "a page was folded into a summary before the reviewer saw it")
+
+    def test_review_that_cannot_fit_fails_instead_of_aborting_the_run(self):
+        with patch.object(self.h, "call_model", side_effect=AssertionError("must not be called")):
+            verdict = self.h.review("T" * 20000, "answer", "max")
+        self.assertTrue(verdict.startswith("FAIL\nThe task, the answer and the evidence summary do not fit"))
+
+    def test_failed_flag_covers_commands_that_exited_non_zero(self):
+        entry = self.h.evidence_entry
+        row = {"agent": "worker", "tool": "run_shell", "arguments": "{}"}
+        self.assertTrue(entry(0, row | {"result": "exit=1\n3 failed"}, 0)["failed"])
+        self.assertTrue(entry(0, row | {"result": "exit=none after 0s\ncannot start"}, 0)["failed"])
+        self.assertTrue(entry(0, row | {"result": "exit=2 after 4s\nusage"}, 0)["failed"])
+        self.assertFalse(entry(0, row | {"result": "exit=0 after 2s\nall passed"}, 0)["failed"])
+        self.assertFalse(entry(0, row | {"result": "exit=0\n"}, 0)["failed"])
+
+    def test_compaction_keeps_the_newest_tool_result_it_has_not_shown(self):
+        for size in (3000, 6000):                      # fits beside the summary, or only once it is shortened
+            with self.subTest(result_bytes=size):
+                turns = []
+                for n in range(6):
+                    turns += [{"role": "assistant", "content": None, "tool_calls": [
+                                  {"id": f"c{n}", "type": "function",
+                                   "function": {"name": "read_file", "arguments": "{}"}}]},
+                              {"role": "tool", "tool_call_id": f"c{n}", "content": f"result {n} " + "x" * size}]
+                with patch.object(self.h, "CONTEXT_WINDOW", 16384), patch.object(
+                        self.h, "call_model", return_value=self.h.Reply("S" * 5000, [])):
+                    messages, kept, summary = self.h.prepare_context("system", "task", "", turns, "", [], 2048, 100000)
+                self.assertEqual(messages[-1]["content"], turns[-1]["content"])
+                self.assertLessEqual(self.h.prompt_size(messages, []), 16384 - 2048 - 4096)
+
     def test_index_entries_say_enough_to_choose_a_record(self):
         self.budget.observations[3] = {"agent": "worker", "tool": "run_shell",
                                        "arguments": json.dumps({"command": "pytest"}),

@@ -101,6 +101,7 @@ GUIDANCE = {   # the behavioural half of a level: one line added to every system
 BUDGET = contextvars.ContextVar("budget", default=None)
 TOOL_SCOPE = contextvars.ContextVar("tool_scope", default=())
 REVIEW_EVIDENCE = contextvars.ContextVar("review_evidence", default=None)
+EVIDENCE_PAGE = contextvars.ContextVar("evidence_page", default=None)   # request bytes per page
 
 
 class BudgetExceeded(RuntimeError):
@@ -627,25 +628,45 @@ def compact(turns: list[dict], summary: str, keep_recent: int = KEEP_RECENT) -> 
     return recent, clip_bytes(new_summary, min(MAX_TOOL_CHARS, limit // 2))
 
 
+def last_exchange(turns: list[dict]) -> int:
+    """How many trailing messages form the newest assistant turn and what answered it."""
+    for back, message in enumerate(reversed(turns), 1):
+        if message["role"] == "assistant":
+            return back
+    return 0
+
+
 def prepare_context(system: str, task: str, summary: str, turns: list[dict], plan: str,
                     tools: list[Tool], max_tokens: int, prompt_budget: int) -> tuple[list[dict], list[dict], str]:
     limit = CONTEXT_WINDOW - max_tokens - 4096
-    if prompt_size(build_messages(system, task, "", [], plan), tools) > limit:
+
+    def size(summary: str, turns: list[dict]) -> int:
+        return prompt_size(build_messages(system, task, summary, turns, plan), tools)
+
+    if size("", []) > limit:
         raise ValueError("Pinned task, plan and tool definitions exceed the context budget; "
                          "shorten them or increase LLM_CONTEXT_WINDOW")
     first = True
     while True:
-        while summary and prompt_size(build_messages(system, task, summary, [], plan), tools) > limit:
+        while summary and size(summary, []) > limit:
             summary = clip_bytes(summary, len(summary.encode("utf-8")) // 2)
         messages = build_messages(system, task, summary, turns, plan)
         fits = prompt_size(messages, tools) <= limit
         if fits and (not first or not turns or prompt_size(messages, []) // 4 <= prompt_budget):
             return messages, turns, summary
-        reduced, summary = compact(turns, summary, KEEP_RECENT if first else 0)
-        if len(reduced) == len(turns):
-            if fits:
+        if first:
+            reduced, summary = compact(turns, summary, KEEP_RECENT)
+            if len(reduced) == len(turns) and fits:
                 return messages, turns, summary
-            reduced, summary = compact(turns, summary, 0)
+        else:
+            newest = last_exchange(turns)
+            if 0 < newest == len(turns) and size("", turns) <= limit:
+                # Only the newest exchange is left and it fits on its own: shorten the summary
+                # rather than fold a tool result into it before the model has seen it.
+                while summary and size(summary, turns) > limit:
+                    summary = clip_bytes(summary, len(summary.encode("utf-8")) // 2)
+                return build_messages(system, task, summary, turns, plan), turns, summary
+            reduced, summary = compact(turns, summary, newest if 0 < newest < len(turns) else 0)
         turns, first = reduced, False
 
 
@@ -681,6 +702,7 @@ class EvidenceJournal:
         self.records = 0
         self.digest = hashlib.sha256()
         self.created = False
+        self.size = 0                        # bytes this object wrote or verified
         self.superseded: str | None = None   # an earlier journal to delete once this one is published
 
     def sibling(self, journal_id: str) -> Path:
@@ -691,6 +713,14 @@ class EvidenceJournal:
         return self.target.with_name(f"{self.target.stem}-{self.id}.evidence.jsonl")
 
     def append(self, observations: list[dict]) -> dict:
+        if self.created:
+            try:
+                intact = self.path.stat().st_size == self.size
+            except OSError:
+                intact = False
+            if not intact:                  # removed or changed by another run sharing the key
+                self.id = uuid.uuid4().hex
+                self.records, self.digest, self.created, self.size = 0, hashlib.sha256(), False, 0
         if not self.created or self.records < len(observations):
             with self.path.open("ab" if self.created else "xb") as stream:
                 self.created = True
@@ -699,6 +729,7 @@ class EvidenceJournal:
                     stream.write(line)
                     self.digest.update(line)
                     self.records += 1
+                    self.size += len(line)
                 stream.flush()
                 os.fsync(stream.fileno())
         return {"journal": self.id, "records": self.records, "sha256": self.digest.hexdigest()}
@@ -743,6 +774,7 @@ class EvidenceJournal:
             self.records, self.digest, self.created = 0, hashlib.sha256(), False
         else:
             self.records, self.digest, self.created = len(rows), digest, True
+            self.size = self.path.stat().st_size
         return rows
 
 
@@ -776,7 +808,10 @@ def save_checkpoint(task: str, summary: str, turns: list[dict]) -> None:
             os.fsync(stream.fileno())
         draft.replace(target)
         if journal.superseded:                          # nothing names it any more
-            journal.sibling(journal.superseded).unlink(missing_ok=True)
+            try:
+                journal.sibling(journal.superseded).unlink(missing_ok=True)
+            except OSError:                             # in use elsewhere: leave it, never fail the run
+                pass
             journal.superseded = None
 
 
@@ -815,6 +850,15 @@ VERIFY_PROMPT = (
     "the single word CONFIRMED. If not, fix the problem, then give the full corrected "
     "answer.")
 
+def page_fits(text: str, tool_name: str) -> bool:
+    """Within the tool's limit and, during a review, within the room the reviewer's next
+    request has for it, counted as the escaped bytes the request will carry."""
+    if len(text.encode("utf-8")) > min(MAX_TOOL_CHARS, REGISTRY[tool_name].max_chars):
+        return False
+    room = EVIDENCE_PAGE.get()
+    return room is None or len(json.dumps(text)) <= room
+
+
 @tool("list_evidence", "Index retained runtime tool observations for this independent review. "
       "Start at offset 0 and follow next_offset; indices identify records for read_evidence.",
       {"type": "object", "additionalProperties": False, "required": ["offset"],
@@ -832,8 +876,7 @@ def list_evidence(offset: int) -> str:
         item.pop("result")
         page = {"total_records": len(evidence), "items": items + [item],
                 "next_offset": index + 1 if index + 1 < len(evidence) else None}
-        if len(json.dumps(page, ensure_ascii=True).encode("utf-8")) > min(
-                MAX_TOOL_CHARS, REGISTRY["list_evidence"].max_chars):
+        if not page_fits(json.dumps(page, ensure_ascii=True), "list_evidence"):
             break
         items.append(item)
     if not items and offset < len(evidence):
@@ -870,7 +913,7 @@ def read_evidence(index: int, offset: int) -> str:
     fits, too_long = 0, min(len(text) - offset, limit) + 1     # the longest page that fits the limit
     while too_long - fits > 1:
         middle = (fits + too_long) // 2
-        if len(page(offset + middle).encode("utf-8")) <= limit:
+        if page_fits(page(offset + middle), "read_evidence"):
             fits = middle
         else:
             too_long = middle
@@ -882,19 +925,22 @@ def read_evidence(index: int, offset: int) -> str:
 def evidence_entry(index: int, row: dict, width: int) -> dict:
     """One record as the reviewer first sees it: who did what, how big, shortened to width."""
     entry = {"index": index, "agent": clip(row["agent"], 80), "tool": clip(row["tool"], 80),
-             "result_chars": len(row["result"]), "failed": row["result"].startswith(("ERROR", "DENIED"))}
+             "result_chars": len(row["result"]),
+             "failed": bool(re.match(r"ERROR|DENIED|exit=(?!0\b)", row["result"]))}
     if width:
         entry["arguments"] = clip(row["arguments"], width)
     entry["result"] = clip(row["result"], 2 * width) if width else ""
     return entry
 
 
-def evidence_brief(evidence: tuple[dict, ...]) -> str:
-    """The evidence in the review brief, at most MAX_TOOL_CHARS bytes: every record when they
-    fit, otherwise an entry per record with arguments and results shortened evenly, and only
-    when even bare entries do not fit, as many entries as do. read_evidence reads the rest."""
+def evidence_brief(evidence: tuple[dict, ...], limit: int | None = None) -> str:
+    """The evidence in the review brief, at most `limit` bytes (MAX_TOOL_CHARS by default):
+    every record when they fit, otherwise an entry per record with arguments and results
+    shortened evenly, then as many bare entries as fit, and at the least the record count.
+    read_evidence reads the rest."""
+    limit = MAX_TOOL_CHARS if limit is None else limit
     full = json.dumps(list(evidence), ensure_ascii=True)
-    if len(full.encode("utf-8")) <= MAX_TOOL_CHARS:
+    if len(full.encode("utf-8")) <= limit:
         return full
     note = ("Entries are shortened. read_evidence(index, offset=0) returns one record in full; "
             "list_evidence(offset=0) indexes every record.")
@@ -902,15 +948,17 @@ def evidence_brief(evidence: tuple[dict, ...]) -> str:
         text = json.dumps({"total_records": len(evidence), "indexed": True, "note": note,
                            "items": [evidence_entry(i, row, width) for i, row in enumerate(evidence)]},
                           ensure_ascii=True)
-        if len(text.encode("utf-8")) <= MAX_TOOL_CHARS:
+        if len(text.encode("utf-8")) <= limit:
             return text
     envelope = {"total_records": len(evidence), "indexed": True, "note": note, "items": [],
                 "more_from": len(evidence)}
     used, items = len(json.dumps(envelope, ensure_ascii=True)), []
+    if used > limit:
+        return json.dumps({"total_records": len(evidence), "indexed": True})
     for i, row in enumerate(evidence):
         entry = evidence_entry(i, row, 0)
         cost = len(json.dumps(entry, ensure_ascii=True)) + 2
-        if used + cost > MAX_TOOL_CHARS:
+        if used + cost > limit:
             break
         items.append(entry)
         used += cost
@@ -942,16 +990,42 @@ def review(task: str, answer: str, effort: str) -> str:
     budget = BUDGET.get()
     with budget.lock:
         evidence = tuple(dict(row) for row in budget.observations)
-    activity = evidence_brief(evidence)
-    brief = (f"Task given to the agent:\n{task}\n\nAnswer it produced:\n{answer}"
-             f"\n\n[Runtime-observed tool activity]\n{activity}")
     tools = [name for name in ("read_file", "list_dir", "think") if name in TOOL_SCOPE.get()]
     tools += ["list_evidence", "read_evidence"]
-    token = REVIEW_EVIDENCE.set(evidence)
+
+    def brief(activity: str) -> str:
+        return (f"Task given to the agent:\n{task}\n\nAnswer it produced:\n{answer}"
+                f"\n\n[Runtime-observed tool activity]\n{activity}")
+
+    # Fit the brief and the evidence pages to the room this reviewer really has: its request
+    # limit at this effort, minus its fixed prompt. The brief takes at most half of that room and
+    # three pages fit in the rest; compaction keeps the newest page when more accumulate.
+    level = EFFORTS[effort]
+    limit = CONTEXT_WINDOW - budgets(level)[0] - 4096
+    system, schemas = f"{REVIEWER_SYSTEM}\n\n{GUIDANCE[level.name]}", [REGISTRY[n] for n in tools if n in REGISTRY]
+
+    def pinned(activity: str) -> int:
+        return prompt_size(build_messages(system, brief(activity), "", []), schemas)
+
+    base = pinned("")
+    room = limit - base - 512                           # the assistant turns around the pages
+    allowance = max(0, min(MAX_TOOL_CHARS, room // 2))
+    activity = evidence_brief(evidence, allowance)
+    while allowance and pinned(activity) - base > room // 2:
+        allowance = allowance * 4 // 5
+        activity = evidence_brief(evidence, allowance)
+    page = max(512, min(MAX_TOOL_CHARS, (room - (pinned(activity) - base)) // 3))
+    evidence_token, page_token = REVIEW_EVIDENCE.set(evidence), EVIDENCE_PAGE.set(page)
     try:
-        return run_agent(brief, REVIEWER_SYSTEM, tools, label="reviewer", effort=effort)
+        return run_agent(brief(activity), REVIEWER_SYSTEM, tools, label="reviewer", effort=effort)
+    except ValueError as err:
+        if not str(err).startswith("Pinned task"):
+            raise
+        return ("FAIL\nThe task, the answer and the evidence summary do not fit the reviewer's "
+                "context window; shorten the task or raise LLM_CONTEXT_WINDOW.")
     finally:
-        REVIEW_EVIDENCE.reset(token)
+        REVIEW_EVIDENCE.reset(evidence_token)
+        EVIDENCE_PAGE.reset(page_token)
 
 
 # ---------------------------------------------------------------- the loop

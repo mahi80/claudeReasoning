@@ -203,6 +203,44 @@ class CheckpointTests(unittest.TestCase):
         self.assertFalse(self.journal(original).exists())
         self.assertEqual(self.inspect(final), [self.row, self.row])
 
+    def test_in_process_resume_skips_a_checkpoint_that_names_another_journal(self):
+        self.budget.observations = [self.row | {"result": "this run"}]
+        self.save()
+        other = self.fresh_budget()                         # another run takes over the same key
+        other.observations = [self.row | {"result": "the other run"}]
+        self.save()
+        token = self.h.BUDGET.set(self.budget)
+        try:
+            with patch.object(self.h, "call_model", return_value=self.h.Reply("done", [])):
+                result = self.h.run_agent(self.task, "fixture", ["read_file"], effort="medium", resume=True)
+        finally:
+            self.h.BUDGET.reset(token)
+        self.assertEqual(result, "done")
+        self.assertEqual([row["result"] for row in self.budget.observations], ["this run"])
+
+    def test_two_runs_sharing_a_key_keep_their_evidence_resumable(self):
+        first = self.fresh_budget()
+        first.observations = [self.row | {"result": "a1"}]
+        self.save()
+        second = self.fresh_budget()
+        second.observations = [self.row | {"result": "b1"}]
+        self.save()                                         # deletes the journal the key named
+        token = self.h.BUDGET.set(first)
+        try:
+            first.observations.append(self.row | {"result": "a2"})
+            state = self.save()
+        finally:
+            self.h.BUDGET.reset(token)
+        self.assertEqual([row["result"] for row in self.inspect(state)], ["a1", "a2"])
+
+    def test_a_journal_that_cannot_be_deleted_does_not_fail_the_save(self):
+        self.budget.observations = [dict(self.row)]
+        self.save()
+        self.fresh_budget().observations = [dict(self.row), dict(self.row)]
+        with patch.object(Path, "unlink", side_effect=PermissionError("in use by another run")):
+            state = self.save()
+        self.assertEqual(self.inspect(state), [self.row, self.row])
+
     def test_a_new_run_of_the_same_task_leaves_one_journal(self):
         self.budget.observations = [dict(self.row)]
         first = self.save()
@@ -222,8 +260,9 @@ class CheckpointTests(unittest.TestCase):
                     self.h.checkpoint_file(self.task).parent.mkdir(parents=True, exist_ok=True)
                     self.h.checkpoint_file(self.task).write_text(json.dumps(leftover), encoding="utf-8")
                 else:
-                    self.budget.observations = [self.row | {"result": "an earlier process's evidence"}]
-                    self.save()
+                    earlier = self.fresh_budget()               # the earlier process that left it
+                    earlier.observations = [self.row | {"result": "an earlier process's evidence"}]
+                    self.assertEqual(self.save()["evidence"]["records"], 1)
                 budget = self.fresh_budget()
                 replies = [self.h.Reply("", []), self.h.Reply("done", [])]     # low stalls before any tool
                 with patch.object(self.h, "MAX_STEPS", 1), patch.object(self.h, "call_model", side_effect=replies):
