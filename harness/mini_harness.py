@@ -103,7 +103,7 @@ BUDGET = contextvars.ContextVar("budget", default=None)
 TOOL_SCOPE = contextvars.ContextVar("tool_scope", default=())
 REVIEW_EVIDENCE = contextvars.ContextVar("review_evidence", default=None)
 EVIDENCE_PAGE = contextvars.ContextVar("evidence_page", default=None)   # (three reads' pages, a third)
-EVIDENCE_TURN = contextvars.ContextVar("evidence_turn", default=(1, 0))  # (reads in a turn, bytes of the rest)
+EVIDENCE_TURN = contextvars.ContextVar("evidence_turn", default=(1, 0, ()))  # (reads, words, other results' sizes)
 NO_ROOM = "ERROR: no room was left in this turn"
 EVIDENCE_TOOLS = ("list_evidence", "read_evidence")
 TURN_WORDS = 512        # request bytes of a reviewer turn's own words before its pages give way
@@ -687,7 +687,8 @@ def shorten_result(content: str, tool: str | None, bound: int) -> str:
 
         def shown(n: int) -> str:
             return json_text(dict(page, content=page["content"][:n], next_offset=page["offset"] + n))
-        retry = f"{NO_ROOM} for evidence record {page.get('index')} at offset {page['offset']}; read it again"
+        retry = (f"{NO_ROOM} for evidence record {page.get('index')} at offset {page['offset']}; "
+                 "read it again with fewer calls beside it")
     elif (tool == "list_evidence" and isinstance(page, dict) and isinstance(page.get("items"), list)
             and page["items"] and isinstance(page["items"][0], dict)
             and type(page["items"][0].get("index")) is int):
@@ -695,9 +696,9 @@ def shorten_result(content: str, tool: str | None, bound: int) -> str:
 
         def shown(n: int) -> str:
             return json_text(dict(page, items=page["items"][:n], next_offset=first + n))
-        retry = f"{NO_ROOM} for the evidence index at offset {first}; list it again"
+        retry = f"{NO_ROOM} for the evidence index at offset {first}; list it again with fewer calls beside it"
     else:
-        return clip_bytes(content, bound)
+        return clip_bytes(content, max(bound, 200))   # an error stays readable
     low, high = 0, total                              # the longest prefix that fits the bound
     while high - low > 1:
         middle = (low + high) // 2
@@ -759,17 +760,34 @@ def fit_exchange(turns: list[dict], fits: Callable[[list[dict]], bool]) -> list[
     quiet = shortened(quieter(head))
     if quiet is not None or loud is not None:
         return quiet if quiet is not None else loud
-    if any(names.get(i) in EVIDENCE_TOOLS for i in answers):
+    if EVIDENCE_PAGE.get() is not None and any(names.get(i) in EVIDENCE_TOOLS for i in answers):
         # A reviewer turn with no room even for that keeps its calls and says which results had
         # none, rather than fold pages it never saw. Other agents fold, since rerunning their
         # tools could repeat side effects.
-        noted = [quieter(head)] + [
+        speaker = quieter(head)
+        noted = [speaker] + [
             dict(m, content=shorten_result(m["content"], names[i], 0) if names.get(i) in EVIDENCE_TOOLS
                  else f"{NO_ROOM} for this result; call it again with fewer calls beside it")
             if i in results else m for i, m in enumerate(rest)]
         if fits(noted):
             trace("context_fitted", part="noted")
             return noted
+        # Not even that: keep only the evidence calls and their notes, and say what was dropped.
+        keep = [i for i in answers if names.get(i) in EVIDENCE_TOOLS]
+        kept_ids = {rest[i].get("tool_call_id") for i in keep}
+        if len(answers) == len(calls):
+            evidence_calls = [speaker["tool_calls"][k] for k, i in enumerate(answers) if i in keep]
+        else:
+            evidence_calls = [c for c in speaker.get("tool_calls") or [] if c["id"] in kept_ids]
+        dropped = len(answers) - len(keep)
+        bare = [dict(speaker, tool_calls=evidence_calls)] + [
+            dict(rest[i], content=shorten_result(rest[i]["content"], names[i], 0)
+                 + (f"; {dropped} other calls in this turn were dropped for room, call them again separately"
+                    if n == 0 and dropped else ""))
+            for n, i in enumerate(keep)]
+        if fits(bare):
+            trace("context_fitted", part="evidence only", dropped=dropped)
+            return bare
     return None
 
 
@@ -779,14 +797,20 @@ def quieter(head: dict, limit: int = 200) -> dict:
     for c in head.get("tool_calls") or []:
         if c["function"]["name"] == "think":
             try:
-                thought = str(json.loads(c["function"]["arguments"]).get("thought", ""))
-            except (ValueError, AttributeError):
-                thought = str(c["function"]["arguments"])
-            c = dict(c, function=dict(c["function"], arguments=json.dumps({"thought": clip_bytes(thought, limit)})))
+                try:
+                    thought = str(json.loads(c["function"]["arguments"]).get("thought", ""))
+                except (ValueError, AttributeError):
+                    thought = str(c["function"]["arguments"])
+                c = dict(c, function=dict(c["function"], arguments=json.dumps({"thought": clip_bytes(thought, limit)})))
+            except UnicodeError:                      # a lone surrogate: leave the call as it is
+                pass
         calls.append(c)
     shorter = dict(head)
     if isinstance(head.get("content"), str):
-        shorter["content"] = clip_bytes(head["content"], limit)
+        try:
+            shorter["content"] = clip_bytes(head["content"], limit)
+        except UnicodeError:
+            pass
     if head.get("tool_calls"):
         shorter["tool_calls"] = calls
     return shorter
@@ -1038,19 +1062,32 @@ def page_fits(text: str, tool_name: str) -> bool:
     if page is None:
         return True
     pages, third = page
-    reads, own = EVIDENCE_TURN.get()
+    reads, words, others = EVIDENCE_TURN.get()
     share = max(1, reads)
-    # Up to three reads split the room kept for three, envelopes they leave unused included;
-    # every read keeps at least a third. The turn's own words and other calls come out of it.
-    budget = max(third, (pages + page_overhead(3) - page_overhead(share)) // share)
-    budget -= max(0, own - TURN_WORDS) // share
+    if not others:
+        # Up to three reads split the room kept for three, envelopes they leave unused included;
+        # every read keeps at least a third. The turn's own words come out of it.
+        budget = max(third, (pages + page_overhead(3) - page_overhead(share)) // share)
+        budget -= max(0, words - TURN_WORDS) // share
+    else:
+        # Beside other results, a read gets the common bound fit_exchange would cut the turn to:
+        # a smaller result is charged in full, a larger one only up to that bound.
+        room = (pages + page_overhead(3) - page_overhead(share + len(others))
+                - max(0, words - TURN_WORDS))
+        budget, high = 0, max(room, 0) + 1
+        while high - budget > 1:
+            middle = (budget + high) // 2
+            if share * middle + sum(min(size, middle) for size in others) <= room:
+                budget = middle
+            else:
+                high = middle
     return len(json.dumps(text)) <= max(256, budget)
 
 
 @tool("list_evidence", "Index retained runtime tool observations for this independent review. "
       "Start at offset 0 and follow next_offset; indices identify records for read_evidence.",
       {"type": "object", "additionalProperties": False, "required": ["offset"],
-       "properties": {"offset": {"type": "integer", "minimum": 0}}}, parallel=True)
+       "properties": {"offset": {"type": "integer", "minimum": 0}}}, parallel=True, repeatable=True)
 def list_evidence(offset: int) -> str:
     evidence = REVIEW_EVIDENCE.get()
     if evidence is None or "list_evidence" not in TOOL_SCOPE.get():
@@ -1077,7 +1114,7 @@ def list_evidence(offset: int) -> str:
       "list_evidence and character offset 0, then follow next_offset. Already-clipped results stay incomplete.",
       {"type": "object", "additionalProperties": False, "required": ["index", "offset"],
        "properties": {"index": {"type": "integer", "minimum": 0},
-                      "offset": {"type": "integer", "minimum": 0}}}, parallel=True)
+                      "offset": {"type": "integer", "minimum": 0}}}, parallel=True, repeatable=True)
 def read_evidence(index: int, offset: int) -> str:
     evidence = REVIEW_EVIDENCE.get()
     if evidence is None or "read_evidence" not in TOOL_SCOPE.get():
@@ -1351,12 +1388,14 @@ def _run_agent(task: str, system: str, tool_names: list[str], label: str,
                 continue
             token = None
             if group is reads:
+                thinks = [i for i in others if calls[i]["name"] == "think"]
                 words = prompt_size([{"role": "assistant", "content": text or None, "tool_calls": [
                     {"id": calls[i]["id"], "type": "function",
                      "function": {"name": calls[i]["name"], "arguments": calls[i]["arguments"]}}
-                    for i in others]}] + [{"role": "tool", "tool_call_id": calls[i]["id"], "content": results[i]}
-                                          for i in others], [])
-                token = EVIDENCE_TURN.set((len(reads), words))
+                    for i in thinks]}] + [{"role": "tool", "tool_call_id": calls[i]["id"], "content": results[i]}
+                                          for i in thinks], [])
+                sizes = tuple(len(json.dumps(results[i])) for i in others if i not in thinks)
+                token = EVIDENCE_TURN.set((len(reads), words, sizes))
             try:
                 batch = [calls[i] for i in group]
                 if len(batch) > 1 and all(c["name"] in allowed and allowed[c["name"]].parallel
