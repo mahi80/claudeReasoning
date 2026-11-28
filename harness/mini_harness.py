@@ -636,6 +636,38 @@ def last_exchange(turns: list[dict]) -> int:
     return 0
 
 
+def fit_exchange(turns: list[dict], fits: Callable[[list[dict]], bool]) -> list[dict] | None:
+    """The newest exchange (turns[0] is its assistant turn) shortened to fit instead of folded
+    into a summary before the model has seen its results: first the reasoning kept with its
+    calls, then its tool results, each to the same bound and marked. None if that cannot fit."""
+    if fits(turns):
+        return turns
+    head, rest = dict(turns[0]), list(turns[1:])
+    reasoning = head.pop("reasoning", "")
+    if fits([head] + rest):
+        while reasoning and not fits([dict(head, reasoning=reasoning)] + rest):
+            reasoning = clip_bytes(reasoning, len(reasoning.encode("utf-8")) // 2)
+        trace("context_fitted", part="reasoning", chars=len(reasoning))
+        return [dict(head, reasoning=reasoning) if reasoning else head] + rest
+    results = [i for i, m in enumerate(rest) if m["role"] == "tool" and m.get("content")]
+
+    def cut(bound: int) -> list[dict]:
+        return [head] + [dict(m, content=clip_bytes(m["content"], bound)) if i in results else m
+                         for i, m in enumerate(rest)]
+
+    low, high = 0, max((len(rest[i]["content"].encode("utf-8")) for i in results), default=0)
+    while high - low > 1:                             # the largest bound at which every result fits
+        middle = (low + high) // 2
+        if fits(cut(middle)):
+            low = middle
+        else:
+            high = middle
+    if low < 200:                                     # too little would be left to show
+        return None
+    trace("context_fitted", part="results", bound=low)
+    return cut(low)
+
+
 def prepare_context(system: str, task: str, summary: str, turns: list[dict], plan: str,
                     tools: list[Tool], max_tokens: int, prompt_budget: int) -> tuple[list[dict], list[dict], str]:
     limit = CONTEXT_WINDOW - max_tokens - 4096
@@ -660,12 +692,14 @@ def prepare_context(system: str, task: str, summary: str, turns: list[dict], pla
                 return messages, turns, summary
         else:
             newest = last_exchange(turns)
-            if 0 < newest == len(turns) and size("", turns) <= limit:
-                # Only the newest exchange is left and it fits on its own: shorten the summary
-                # rather than fold a tool result into it before the model has seen it.
-                while summary and size(summary, turns) > limit:
+            fitted = fit_exchange(turns, lambda t: size("", t) <= limit) if 0 < newest == len(turns) else None
+            if fitted is not None:
+                # Only the newest exchange is left: keep the tool results the model has not seen.
+                # Shorten the summary, and if need be the reasoning kept with the calls and then
+                # the results themselves, rather than fold them into the summary unseen.
+                while summary and size(summary, fitted) > limit:
                     summary = clip_bytes(summary, len(summary.encode("utf-8")) // 2)
-                return build_messages(system, task, summary, turns, plan), turns, summary
+                return build_messages(system, task, summary, fitted, plan), fitted, summary
             reduced, summary = compact(turns, summary, newest if 0 < newest < len(turns) else 0)
         turns, first = reduced, False
 
@@ -850,6 +884,13 @@ VERIFY_PROMPT = (
     "the single word CONFIRMED. If not, fix the problem, then give the full corrected "
     "answer.")
 
+def json_text(value) -> str:
+    """JSON that keeps non-ASCII text as it is, so a request escapes it once rather than twice;
+    lone surrogates, which UTF-8 cannot carry, stay escaped."""
+    return re.sub("[\ud800-\udfff]", lambda m: f"\\u{ord(m.group()):04x}",
+                  json.dumps(value, ensure_ascii=False))
+
+
 def page_fits(text: str, tool_name: str) -> bool:
     """Within the tool's limit and, during a review, within the room the reviewer's next
     request has for it, counted as the escaped bytes the request will carry."""
@@ -876,14 +917,13 @@ def list_evidence(offset: int) -> str:
         item.pop("result")
         page = {"total_records": len(evidence), "items": items + [item],
                 "next_offset": index + 1 if index + 1 < len(evidence) else None}
-        if not page_fits(json.dumps(page, ensure_ascii=True), "list_evidence"):
+        if not page_fits(json_text(page), "list_evidence"):
             break
         items.append(item)
     if not items and offset < len(evidence):
         return "ERROR: evidence page limit is too small for an index entry"
-    return json.dumps({"total_records": len(evidence), "items": items,
-                       "next_offset": offset + len(items) if offset + len(items) < len(evidence) else None},
-                      ensure_ascii=True)
+    return json_text({"total_records": len(evidence), "items": items,
+                      "next_offset": offset + len(items) if offset + len(items) < len(evidence) else None})
 
 
 @tool("read_evidence", "Read a retained observation as paginated JSON text. Use an index from "
@@ -898,15 +938,14 @@ def read_evidence(index: int, offset: int) -> str:
     if type(index) is not int or not 0 <= index < len(evidence):
         return "ERROR: index must identify a retained observation"
     time_left(120)
-    text = json.dumps(evidence[index], ensure_ascii=True)
+    text = json_text(evidence[index])
     if type(offset) is not int or not 0 <= offset <= len(text):
         return "ERROR: offset must identify a character position in this observation"
     limit = min(MAX_TOOL_CHARS, REGISTRY["read_evidence"].max_chars)
 
     def page(end: int) -> str:
-        return json.dumps({"index": index, "offset": offset, "total_chars": len(text),
-                           "content": text[offset:end], "next_offset": end if end < len(text) else None},
-                          ensure_ascii=True)
+        return json_text({"index": index, "offset": offset, "total_chars": len(text),
+                          "content": text[offset:end], "next_offset": end if end < len(text) else None})
 
     if offset == len(text):
         return page(offset)
@@ -939,30 +978,29 @@ def evidence_brief(evidence: tuple[dict, ...], limit: int | None = None) -> str:
     shortened evenly, then as many bare entries as fit, and at the least the record count.
     read_evidence reads the rest."""
     limit = MAX_TOOL_CHARS if limit is None else limit
-    full = json.dumps(list(evidence), ensure_ascii=True)
+    full = json_text(list(evidence))
     if len(full.encode("utf-8")) <= limit:
         return full
     note = ("Entries are shortened. read_evidence(index, offset=0) returns one record in full; "
             "list_evidence(offset=0) indexes every record.")
     for width in (600, 240, 100, 40, 0):
-        text = json.dumps({"total_records": len(evidence), "indexed": True, "note": note,
-                           "items": [evidence_entry(i, row, width) for i, row in enumerate(evidence)]},
-                          ensure_ascii=True)
+        text = json_text({"total_records": len(evidence), "indexed": True, "note": note,
+                          "items": [evidence_entry(i, row, width) for i, row in enumerate(evidence)]})
         if len(text.encode("utf-8")) <= limit:
             return text
     envelope = {"total_records": len(evidence), "indexed": True, "note": note, "items": [],
                 "more_from": len(evidence)}
-    used, items = len(json.dumps(envelope, ensure_ascii=True)), []
+    used, items = len(json_text(envelope).encode("utf-8")), []
     if used > limit:
         return json.dumps({"total_records": len(evidence), "indexed": True})
     for i, row in enumerate(evidence):
         entry = evidence_entry(i, row, 0)
-        cost = len(json.dumps(entry, ensure_ascii=True)) + 2
+        cost = len(json_text(entry).encode("utf-8")) + 2
         if used + cost > limit:
             break
         items.append(entry)
         used += cost
-    return json.dumps({**envelope, "items": items, "more_from": len(items)}, ensure_ascii=True)
+    return json_text({**envelope, "items": items, "more_from": len(items)})
 
 
 REVIEWER_SYSTEM = (
@@ -985,6 +1023,16 @@ REJECTED = ("An independent reviewer rejected the answer:\n{verdict}\n\n"
             "Fix these problems, then give the full corrected answer.")
 
 
+def page_overhead(pages: int) -> int:
+    """Request bytes that `pages` evidence reads in one reviewer turn add besides the pages
+    themselves: the turn's tool calls and each result's message envelope."""
+    call = {"id": "call_" + "0" * 59, "type": "function",
+            "function": {"name": "read_evidence", "arguments": json.dumps({"index": 10 ** 6, "offset": 10 ** 7})}}
+    exchange = [{"role": "assistant", "content": None, "tool_calls": [call] * pages}]
+    exchange += [{"role": "tool", "tool_call_id": call["id"], "content": ""}] * pages
+    return prompt_size(exchange, []) - prompt_size([], [])
+
+
 def review(task: str, answer: str, effort: str) -> str:
     """A fresh reviewer sees observed tool results, not the coordinator's reasoning."""
     budget = BUDGET.get()
@@ -999,7 +1047,8 @@ def review(task: str, answer: str, effort: str) -> str:
 
     # Fit the brief and the evidence pages to the room this reviewer really has: its request
     # limit at this effort, minus its fixed prompt. The brief takes at most half of that room and
-    # three pages fit in the rest; compaction keeps the newest page when more accumulate.
+    # three pages, with their calls and message envelopes, fit in the rest; compaction keeps the
+    # newest pages when more accumulate.
     level = EFFORTS[effort]
     limit = CONTEXT_WINDOW - budgets(level)[0] - 4096
     system, schemas = f"{REVIEWER_SYSTEM}\n\n{GUIDANCE[level.name]}", [REGISTRY[n] for n in tools if n in REGISTRY]
@@ -1008,7 +1057,7 @@ def review(task: str, answer: str, effort: str) -> str:
         return prompt_size(build_messages(system, brief(activity), "", []), schemas)
 
     base = pinned("")
-    room = limit - base - 512                           # the assistant turns around the pages
+    room = limit - base - 512 - page_overhead(3)        # the reviewer's own words, three page reads
     allowance = max(0, min(MAX_TOOL_CHARS, room // 2))
     activity = evidence_brief(evidence, allowance)
     while allowance and pinned(activity) - base > room // 2:

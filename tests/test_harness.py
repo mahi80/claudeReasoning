@@ -569,8 +569,11 @@ r0 = len(mock_llm.REQUESTS)
 with patch.object(h, "call_model", side_effect=unmetered_model):
     out = h.run_agent("[scenario:large_result] bounded without usage", SYSTEM, ["load_skill"])
 requests = mock_llm.REQUESTS[r0:]
-check("large tool results are compacted before the next call even without usage data",
-      out == "finished large result" and len(requests) >= 3
+shown = [m["content"] for m in requests[-1]["messages"] if m["role"] == "tool"]
+check("a tool result too large for the context is shortened in place, not folded unseen, "
+      "before the next call even without usage data",
+      out == "finished large result" and len(requests) == 2 and len(shown) == 1
+      and "[context clipped]" in shown[0] and len(shown[0]) > 1000
       and all(request_size(r) + r["max_tokens"] + 4096 <= h.CONTEXT_WINDOW for r in requests), out)
 
 out, reqs, evs = run_at("medium", "[scenario:scoped] enforce worker permissions")

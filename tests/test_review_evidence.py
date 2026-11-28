@@ -154,6 +154,84 @@ class ReviewEvidenceTests(unittest.TestCase):
                 self.assertEqual(messages[-1]["content"], turns[-1]["content"])
                 self.assertLessEqual(self.h.prompt_size(messages, []), 16384 - 2048 - 4096)
 
+    def test_three_parallel_page_reads_reach_the_reviewer_whole(self):
+        rows = [{"agent": "worker", "tool": "read_file", "arguments": json.dumps({"path": f"f{n}.txt"}),
+                 "result": f"record {n} " + "x" * 5900} for n in range(3)]
+        for effort in ("xhigh", "max"):
+            with self.subTest(effort=effort):
+                self.budget.observations = [dict(row) for row in rows]
+                requests = []
+
+                def model(messages, tools, max_tokens=4096, extras=None):
+                    if messages[0]["content"].startswith("Summarise this agent transcript"):
+                        return self.h.Reply("SUMMARY: pages were read.", [])
+                    requests.append((messages, self.h.prompt_size(messages, tools)))
+                    if messages[-1]["role"] == "tool":
+                        return self.h.Reply("PASS", [])
+                    return self.h.Reply("", [{"id": f"call_{n}", "name": "read_evidence",
+                                              "arguments": json.dumps({"index": n, "offset": 0})}
+                                             for n in range(3)])
+                with patch.object(self.h, "call_model", side_effect=model):
+                    verdict = self.h.review("T" * 1000, "A" * 600, effort)
+                limit = self.h.CONTEXT_WINDOW - self.h.budgets(self.h.EFFORTS[effort])[0] - 4096
+                self.assertEqual(verdict, "PASS")
+                messages, size = requests[-1]
+                pages = [json.loads(m["content"]) for m in messages if m["role"] == "tool"]
+                self.assertEqual([page["index"] for page in pages], [0, 1, 2])
+                self.assertTrue(all(page["content"] for page in pages))
+                self.assertLessEqual(size, limit)
+
+    def test_kept_reasoning_is_shortened_before_a_page_is_folded(self):
+        self.budget.observations = [{"agent": "worker", "tool": "read_file", "arguments": "{}",
+                                     "result": "line of text\n" * 600}]
+        for effort in ("xhigh", "max"):
+            with self.subTest(effort=effort):
+                requests, summaries = [], []
+                paging = self.paging_reviewer(requests, summaries)
+
+                def reasoning_model(*args, **kwargs):
+                    reply = paging(*args, **kwargs)
+                    reply.thought = "weighing the evidence " * 450         # about 10 KB per turn
+                    return reply
+                with patch.object(self.h, "KEEP_REASONING", True), patch.object(
+                        self.h, "call_model", side_effect=reasoning_model):
+                    verdict = self.h.review("T" * 1000, "A" * 600, effort)
+                limit = self.h.CONTEXT_WINDOW - self.h.budgets(self.h.EFFORTS[effort])[0] - 4096
+                self.assertEqual(verdict, "PASS")
+                self.assertGreater(len(requests), 2)
+                self.assertTrue(all(size <= limit for _, size in requests))
+                self.assertTrue(all(messages[-1]["role"] == "tool" and "[context clipped]" not in messages[-1]["content"]
+                                    for messages, _ in requests[1:]),
+                                "a page was folded or cut before the reviewer saw it")
+
+    def test_non_ascii_evidence_reaches_the_reviewer_as_text_escaped_once(self):
+        self.budget.observations = [{"agent": "worker", "tool": "read_file", "arguments": '{"path": "笔记.txt"}',
+                                     "result": "中文证据 " * 50}]
+        self.enable_evidence()
+        page = self.h.read_evidence(0, 0)
+        self.assertIn("中文证据", page)
+        self.assertNotIn("\\u4e2d", page)
+        self.assertEqual(json.loads(json.loads(page)["content"]), self.budget.observations[0])
+        self.assertIn("笔记.txt", self.h.list_evidence(0))
+        with patch.object(self.h, "run_agent", return_value="PASS") as agent:
+            self.h.review("review fixture", "answer", "xhigh")
+        self.assertIn("中文证据", agent.call_args.args[0])
+
+    def test_newest_results_too_big_together_are_shortened_not_folded(self):
+        calls = [{"id": f"c{n}", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}
+                 for n in range(5)]
+        turns = [{"role": "assistant", "content": None, "tool_calls": calls}]
+        turns += [{"role": "tool", "tool_call_id": f"c{n}", "content": f"result {n} " + "x" * 5990}
+                  for n in range(5)]
+        with patch.object(self.h, "CONTEXT_WINDOW", 16384), patch.object(
+                self.h, "call_model", side_effect=AssertionError("the newest results must not be folded")):
+            messages, kept, summary = self.h.prepare_context("system", "task", "", turns, "", [], 2048, 100000)
+        results = [m for m in messages if m["role"] == "tool"]
+        self.assertEqual([m["tool_call_id"] for m in results], [f"c{n}" for n in range(5)])
+        self.assertTrue(all(m["content"].startswith(f"result {n} ") and "[context clipped]" in m["content"]
+                            for n, m in enumerate(results)))
+        self.assertLessEqual(self.h.prompt_size(messages, []), 16384 - 2048 - 4096)
+
     def test_index_entries_say_enough_to_choose_a_record(self):
         self.budget.observations[3] = {"agent": "worker", "tool": "run_shell",
                                        "arguments": json.dumps({"command": "pytest"}),
