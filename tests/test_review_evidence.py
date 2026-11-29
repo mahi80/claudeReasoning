@@ -1,0 +1,1212 @@
+from __future__ import annotations
+
+import importlib
+import json
+import os
+import re
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "harness"))
+NOT_RUN = "ERROR: not run: the run had already stopped."
+
+
+class ReviewEvidenceTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory(prefix="review-evidence-")
+        cls.addClassCleanup(cls.tmp.cleanup)
+        root = Path(cls.tmp.name)
+        with patch.dict(os.environ, {"LLM_API_KEY": "EMPTY", "LLM_BASE_URL": "http://127.0.0.1:9/v1",
+                                     "AGENT_WORKSPACE": str(root / "workspace"),
+                                     "AGENT_TRACE": str(root / "trace.jsonl"),
+                                     "AGENT_CHECKPOINTS": str(root / "checkpoints"),
+                                     "AGENT_MAX_COST_USD": "0"}):
+            cls.h = importlib.import_module("mini_harness")
+        cls.addClassCleanup(cls.h.client.close)
+
+    def setUp(self):
+        self.budget = self.h.RunBudget(self.h.EFFORTS["xhigh"])
+        self.budget.observations = [{"agent": "worker", "tool": "read_file",
+                                     "arguments": json.dumps({"path": f"fixture-{n}.txt"}),
+                                     "result": "retained result " * 20} for n in range(45)]
+        budget = self.h.BUDGET.set(self.budget)
+        scope = self.h.TOOL_SCOPE.set(("read_file", "list_dir", "think", "list_evidence", "read_evidence"))
+        self.addCleanup(self.h.BUDGET.reset, budget)
+        self.addCleanup(self.h.TOOL_SCOPE.reset, scope)
+
+    def enable_evidence(self):
+        token = self.h.REVIEW_EVIDENCE.set(tuple(dict(row) for row in self.budget.observations))
+        self.addCleanup(self.h.REVIEW_EVIDENCE.reset, token)
+
+    def test_long_review_lists_every_record_within_the_bound(self):
+        with patch.object(self.h, "run_agent", return_value="PASS") as agent:
+            self.assertEqual(self.h.review("review fixture", "answer", "xhigh"), "PASS")
+        brief, system, tools = agent.call_args.args[:3]
+        activity = brief.split("\n\n[Runtime-observed tool activity]\n", 1)[1]
+        metadata = json.loads(activity)
+        self.assertEqual(metadata["total_records"], 45)
+        self.assertTrue(metadata["indexed"])
+        self.assertLessEqual(len(activity.encode("utf-8")), self.h.MAX_TOOL_CHARS)
+        self.assertEqual([item["index"] for item in metadata["items"]], list(range(45)))
+        self.assertTrue(all(item["result_chars"] == 320 and item["tool"] == "read_file"
+                            for item in metadata["items"]))
+        self.assertEqual(set(tools), {"read_file", "list_dir", "think", "list_evidence", "read_evidence"})
+        self.assertIn("retained", system)
+
+    def test_brief_keeps_small_records_whole_and_shortens_only_the_large_one(self):
+        self.budget.observations = [
+            {"agent": "main", "tool": "load_skill", "arguments": '{"name":"arithmetic"}',
+             "result": "Use demo__add for sums. " * 900},
+            {"agent": "worker", "tool": "demo__add", "arguments": '{"a":2,"b":3}', "result": "5"},
+            {"agent": "worker", "tool": "write_file", "arguments": '{"path":"report.txt"}',
+             "result": "wrote 5 characters to report.txt"}]
+        with patch.object(self.h, "run_agent", return_value="PASS") as agent:
+            self.h.review("review fixture", "answer", "xhigh")
+        activity = agent.call_args.args[0].split("\n\n[Runtime-observed tool activity]\n", 1)[1]
+        items = json.loads(activity)["items"]
+        self.assertLessEqual(len(activity.encode("utf-8")), self.h.MAX_TOOL_CHARS)
+        self.assertEqual((items[1]["arguments"], items[1]["result"]), ('{"a":2,"b":3}', "5"))
+        self.assertEqual(items[2]["result"], "wrote 5 characters to report.txt")
+        self.assertEqual(items[0]["result_chars"], len(self.budget.observations[0]["result"]))
+        self.assertIn("characters clipped", items[0]["result"])
+
+    def test_record_pages_fill_the_tool_limit(self):
+        self.budget.observations[0]["result"] = "Use demo__add for sums. " * 900     # 21,600 characters
+        self.enable_evidence()
+        offset, pages = 0, []
+        while offset is not None:
+            text = self.h.read_evidence(0, offset)
+            pages.append(len(text.encode("utf-8")))
+            offset = json.loads(text)["next_offset"]
+        self.assertLessEqual(max(pages), self.h.MAX_TOOL_CHARS)
+        self.assertLessEqual(len(pages), 5)
+        self.assertTrue(all(size > 0.9 * self.h.MAX_TOOL_CHARS for size in pages[:-1]))
+
+    def paging_reviewer(self, requests, summaries):
+        """A model that pages through record 0 and passes once it has read every page."""
+        def model(messages, tools, max_tokens=4096, extras=None):
+            if messages[0]["content"].startswith("Summarise this agent transcript"):
+                summaries.append(len(messages[0]["content"]))
+                return self.h.Reply("SUMMARY: record 0 is being read page by page.", [])
+            requests.append((messages, self.h.prompt_size(messages, tools)))
+            last = messages[-1]
+            offset = 0
+            if last["role"] == "tool":
+                offset = json.loads(last["content"])["next_offset"]
+                if offset is None:
+                    return self.h.Reply("PASS", [])
+            call = {"id": f"page{len(requests)}", "name": "read_evidence",
+                    "arguments": json.dumps({"index": 0, "offset": offset})}
+            return self.h.Reply("", [call])
+        return model
+
+    def test_every_page_reaches_the_reviewer_at_xhigh_and_max(self):
+        rows = [{"agent": "main", "tool": "load_skill", "arguments": '{"name":"arithmetic"}',
+                 "result": "Use demo__add for every sum. " * 700}]
+        rows += [{"agent": "worker", "tool": "read_file", "arguments": json.dumps({"path": f"f{n}.txt"}),
+                  "result": "line of text\n" * 150} for n in range(60)]
+        for effort in ("xhigh", "max"):
+            with self.subTest(effort=effort):
+                self.budget.observations = [dict(row) for row in rows]
+                requests, summaries = [], []
+                with patch.object(self.h, "call_model", side_effect=self.paging_reviewer(requests, summaries)):
+                    verdict = self.h.review("T" * 1000, "A" * 600, effort)
+                limit = self.h.CONTEXT_WINDOW - self.h.budgets(self.h.EFFORTS[effort])[0] - 4096
+                self.assertEqual(verdict, "PASS")
+                self.assertGreater(len(requests), 3)
+                self.assertTrue(all(size <= limit for _, size in requests))
+                self.assertTrue(all(messages[-1]["role"] == "tool" for messages, _ in requests[1:]),
+                                "a page was folded into a summary before the reviewer saw it")
+
+    def test_one_long_record_is_read_well_within_the_reviewer_step_limit(self):
+        self.budget.observations = [{"agent": "main", "tool": "load_skill", "arguments": '{"name":"arithmetic"}',
+                                     "result": "Use demo__add for every sum. " * 700}]
+        for effort in ("xhigh", "max"):
+            with self.subTest(effort=effort):
+                requests, summaries = [], []
+                with patch.object(self.h, "call_model", side_effect=self.paging_reviewer(requests, summaries)):
+                    verdict = self.h.review("T" * 1000, "A" * 2000, effort)
+                self.assertEqual(verdict, "PASS")
+                self.assertLess(len(requests), 20)             # one read per turn gets the whole room
+
+    def test_summary_keeps_as_much_as_fits_beside_the_newest_exchange(self):
+        turns = [{"role": "assistant", "content": None, "reasoning": "weighing it " * 700, "tool_calls": [
+                     {"id": "c0", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}]},
+                 {"role": "tool", "tool_call_id": "c0", "content": "result " + "x" * 3000}]
+        earlier = "EARLIER: the build passed on the second try. " * 110
+        with patch.object(self.h, "CONTEXT_WINDOW", 16384), patch.object(
+                self.h, "call_model", side_effect=AssertionError("the newest results must not be folded")):
+            messages, kept, summary = self.h.prepare_context("system", "task", earlier, turns, "", [], 2048, 100000)
+        limit = 16384 - 2048 - 4096
+        self.assertEqual(messages[-1]["content"], turns[-1]["content"])
+        self.assertGreater(len(summary.encode("utf-8")), self.h.SUMMARY_FLOOR + 500)   # more than the floor fits
+        longer = self.h.clip_bytes(earlier, len(summary.encode("utf-8")) + 64)
+        self.assertGreater(self.h.prompt_size(self.h.build_messages("system", "task", longer, kept, ""), []), limit)
+        self.assertLessEqual(self.h.prompt_size(messages, []), limit)
+
+    def test_newest_results_are_kept_even_when_no_summary_fits_beside_them(self):
+        calls = [{"id": f"c{n}", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}
+                 for n in range(3)]
+        turns = [{"role": "assistant", "content": None, "tool_calls": calls}]
+        turns += [{"role": "tool", "tool_call_id": f"c{n}", "content": f"result {n} " + "x" * 5990}
+                  for n in range(3)]
+        with patch.object(self.h, "CONTEXT_WINDOW", 16384), patch.object(self.h, "SUMMARY_FLOOR", 10 ** 6), \
+                patch.object(self.h, "call_model", side_effect=AssertionError("the newest results must not be folded")):
+            messages, kept, summary = self.h.prepare_context(
+                "system", "task", "EARLIER: " + "z" * 20000, turns, "", [], 2048, 100000)
+        self.assertEqual([m["tool_call_id"] for m in messages if m["role"] == "tool"], ["c0", "c1", "c2"])
+        self.assertLessEqual(self.h.prompt_size(messages, []), 16384 - 2048 - 4096)
+
+    def test_review_that_cannot_fit_fails_instead_of_aborting_the_run(self):
+        with patch.object(self.h, "call_model", side_effect=AssertionError("must not be called")):
+            verdict = self.h.review("T" * 20000, "answer", "max")
+        self.assertTrue(verdict.startswith("FAIL\nThe task, the answer and the evidence summary do not fit"))
+
+    def test_failed_flag_covers_commands_that_exited_non_zero(self):
+        entry = self.h.evidence_entry
+        row = {"agent": "worker", "tool": "run_shell", "arguments": "{}"}
+        self.assertTrue(entry(0, row | {"result": "exit=1\n3 failed"}, 0)["failed"])
+        self.assertTrue(entry(0, row | {"result": "exit=none after 0s\ncannot start"}, 0)["failed"])
+        self.assertTrue(entry(0, row | {"result": "exit=2 after 4s\nusage"}, 0)["failed"])
+        self.assertFalse(entry(0, row | {"result": "exit=0 after 2s\nall passed"}, 0)["failed"])
+        self.assertFalse(entry(0, row | {"result": "exit=0\n"}, 0)["failed"])
+
+    def test_compaction_keeps_the_newest_tool_result_it_has_not_shown(self):
+        for size in (3000, 6000):                      # fits beside the summary, or only once it is shortened
+            with self.subTest(result_bytes=size):
+                turns = []
+                for n in range(6):
+                    turns += [{"role": "assistant", "content": None, "tool_calls": [
+                                  {"id": f"c{n}", "type": "function",
+                                   "function": {"name": "read_file", "arguments": "{}"}}]},
+                              {"role": "tool", "tool_call_id": f"c{n}", "content": f"result {n} " + "x" * size}]
+                with patch.object(self.h, "CONTEXT_WINDOW", 16384), patch.object(
+                        self.h, "call_model", return_value=self.h.Reply("S" * 5000, [])):
+                    messages, kept, summary = self.h.prepare_context("system", "task", "", turns, "", [], 2048, 100000)
+                self.assertEqual(messages[-1]["content"], turns[-1]["content"])
+                self.assertLessEqual(self.h.prompt_size(messages, []), 16384 - 2048 - 4096)
+
+    def test_three_parallel_page_reads_reach_the_reviewer_whole(self):
+        cuts = self.result_cuts()
+        rows = [{"agent": "worker", "tool": "read_file", "arguments": json.dumps({"path": f"f{n}.txt"}),
+                 "result": f"record {n} " + "x" * 5900} for n in range(3)]
+        for effort in ("xhigh", "max"):
+            with self.subTest(effort=effort):
+                self.budget.observations = [dict(row) for row in rows]
+                requests = []
+
+                def model(messages, tools, max_tokens=4096, extras=None):
+                    if messages[0]["content"].startswith("Summarise this agent transcript"):
+                        return self.h.Reply("SUMMARY: pages were read.", [])
+                    requests.append((messages, self.h.prompt_size(messages, tools)))
+                    if messages[-1]["role"] == "tool":
+                        return self.h.Reply("PASS", [])
+                    return self.h.Reply("", [{"id": f"call_{n}", "name": "read_evidence",
+                                              "arguments": json.dumps({"index": n, "offset": 0})}
+                                             for n in range(3)])
+                with patch.object(self.h, "call_model", side_effect=model):
+                    verdict = self.h.review("T" * 1000, "A" * 600, effort)
+                limit = self.h.CONTEXT_WINDOW - self.h.budgets(self.h.EFFORTS[effort])[0] - 4096
+                self.assertEqual(verdict, "PASS")
+                messages, size = requests[-1]
+                pages = [json.loads(m["content"]) for m in messages if m["role"] == "tool"]
+                self.assertEqual([page["index"] for page in pages], [0, 1, 2])
+                self.assertTrue(all(page["content"] for page in pages))
+                self.assertLessEqual(size, limit)
+                self.assertEqual(cuts, [])
+
+    def test_three_parallel_pages_fit_beside_the_summary_of_earlier_pages(self):
+        cuts = self.result_cuts()
+        rows = [{"agent": "worker", "tool": "read_file", "arguments": json.dumps({"path": f"f{n}.txt"}),
+                 "result": f"record {n} " + "x" * 5900} for n in range(9)]
+        for effort, text in [(e, t) for e in ("xhigh", "max") for t in ("pages already read. ", "\u5df2\u8bfb\u9875\u9762\u3002")]:
+            with self.subTest(effort=effort, summary=text):
+                self.budget.observations = [dict(row) for row in rows]
+                requests, state = [], {"next": 0}
+
+                def model(messages, tools, max_tokens=4096, extras=None, text=text):
+                    if messages[0]["content"].startswith("Summarise this agent transcript"):
+                        return self.h.Reply("SUMMARY: " + text * 100, [])
+                    requests.append(messages)
+                    if state["next"] >= len(rows):
+                        return self.h.Reply("PASS", [])
+                    first = state["next"]
+                    state["next"] += 3
+                    return self.h.Reply("", [{"id": f"call_{n}", "name": "read_evidence",
+                                              "arguments": json.dumps({"index": n, "offset": 0})}
+                                             for n in range(first, first + 3)])
+                with patch.object(self.h, "call_model", side_effect=model):
+                    verdict = self.h.review("T" * 1000, "A" * 600, effort)
+                self.assertEqual(verdict, "PASS")
+                summarised = [m for m in requests if "[Summary of your earlier work]" in m[1]["content"]]
+                self.assertTrue(summarised)                   # earlier pages were folded at least once
+                for messages in summarised:
+                    pages = [m["content"] for m in messages if m["role"] == "tool"]
+                    self.assertEqual(len(pages), 3)
+                    self.assertTrue(all("[context clipped]" not in page for page in pages),
+                                    "pages were cut to make room for the summary")
+                self.assertEqual(cuts, [], "pages were cut to make room for the summary")
+
+    def test_kept_reasoning_is_shortened_before_a_page_is_folded(self):
+        cuts = self.result_cuts()
+        self.budget.observations = [{"agent": "worker", "tool": "read_file", "arguments": "{}",
+                                     "result": "line of text\n" * 600}]
+        for effort in ("xhigh", "max"):
+            with self.subTest(effort=effort):
+                requests, summaries = [], []
+                paging = self.paging_reviewer(requests, summaries)
+
+                def reasoning_model(*args, **kwargs):
+                    reply = paging(*args, **kwargs)
+                    reply.thought = "weighing the evidence " * 450         # about 10 KB per turn
+                    return reply
+                with patch.object(self.h, "KEEP_REASONING", True), patch.object(
+                        self.h, "call_model", side_effect=reasoning_model):
+                    verdict = self.h.review("T" * 1000, "A" * 600, effort)
+                limit = self.h.CONTEXT_WINDOW - self.h.budgets(self.h.EFFORTS[effort])[0] - 4096
+                self.assertEqual(verdict, "PASS")
+                self.assertGreater(len(requests), 2)
+                self.assertTrue(all(size <= limit for _, size in requests))
+                self.assertTrue(all(messages[-1]["role"] == "tool" and "[context clipped]" not in messages[-1]["content"]
+                                    for messages, _ in requests[1:]),
+                                "a page was folded or cut before the reviewer saw it")
+                carried = ["[Summary of your earlier work]\nSUMMARY: record 0" in messages[1]["content"]
+                           for messages, _ in requests]
+                first = carried.index(True) if True in carried else len(carried)
+                self.assertTrue(summaries and first < len(carried) and all(carried[first:]),
+                                "the summary of the pages already read was erased")
+                self.assertEqual(cuts, [], "a page was cut although the reasoning could give way")
+
+    def test_non_ascii_evidence_reaches_the_reviewer_as_text_escaped_once(self):
+        self.budget.observations = [{"agent": "worker", "tool": "read_file", "arguments": '{"path": "笔记.txt"}',
+                                     "result": "中文证据 " * 50}]
+        self.enable_evidence()
+        page = self.h.read_evidence(0, 0)
+        self.assertIn("中文证据", page)
+        self.assertNotIn("\\u4e2d", page)
+        self.assertEqual(json.loads(json.loads(page)["content"]), self.budget.observations[0])
+        self.assertIn("笔记.txt", self.h.list_evidence(0))
+        with patch.object(self.h, "run_agent", return_value="PASS") as agent:
+            self.h.review("review fixture", "answer", "xhigh")
+        self.assertIn("中文证据", agent.call_args.args[0])
+
+    def test_summary_of_earlier_work_survives_shortening_the_newest_exchange(self):
+        calls = [{"id": f"c{n}", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}
+                 for n in range(5)]
+        turns = [{"role": "assistant", "content": None, "tool_calls": calls}]
+        turns += [{"role": "tool", "tool_call_id": f"c{n}", "content": f"result {n} " + "x" * 5990}
+                  for n in range(5)]
+        earlier = "EARLIER: pytest skipped test_unicode. " * 60
+        with patch.object(self.h, "CONTEXT_WINDOW", 16384), patch.object(
+                self.h, "call_model", side_effect=AssertionError("the newest results must not be folded")):
+            messages, kept, summary = self.h.prepare_context("system", "task", earlier, turns, "", [], 2048, 100000)
+        self.assertTrue(summary.startswith("EARLIER: pytest skipped test_unicode."))
+        self.assertGreaterEqual(len(summary.encode("utf-8")), 1400)
+        self.assertIn("EARLIER: pytest skipped test_unicode.", messages[1]["content"])
+        self.assertEqual(len([m for m in messages if m["role"] == "tool"]), 5)
+        longer = self.h.clip_bytes(earlier, len(summary.encode("utf-8")) + 64)   # the summary kept is the longest that fits
+        self.assertGreater(self.h.prompt_size(self.h.build_messages("system", "task", longer, kept, ""), []),
+                           16384 - 2048 - 4096)
+        self.assertLessEqual(self.h.prompt_size(messages, []), 16384 - 2048 - 4096)
+
+    def test_a_turn_with_many_parallel_results_is_kept_whole_when_it_fits(self):
+        older = []
+        for n in range(6):
+            older += [{"role": "assistant", "content": None, "tool_calls": [
+                          {"id": f"o{n}", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}]},
+                      {"role": "tool", "tool_call_id": f"o{n}", "content": f"older {n} " + "y" * 3000}]
+        calls = [{"id": f"c{n}", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}
+                 for n in range(10)]
+        newest = [{"role": "assistant", "content": None, "tool_calls": calls}]
+        newest += [{"role": "tool", "tool_call_id": f"c{n}", "content": f"result {n} " + "x" * 1500}
+                   for n in range(10)]
+        with patch.object(self.h, "CONTEXT_WINDOW", 32768), patch.object(
+                self.h, "call_model", return_value=self.h.Reply("SUMMARY: the older reads.", [])):
+            messages, kept, summary = self.h.prepare_context("system", "task", "", older + newest, "", [], 4096, 100000)
+        results = [m for m in messages if m["role"] == "tool"]
+        self.assertEqual([m["tool_call_id"] for m in results], [f"c{n}" for n in range(10)])
+        self.assertTrue(all("[context clipped]" not in m["content"] for m in results))
+        self.assertEqual(summary, "SUMMARY: the older reads.")
+
+    def test_newest_results_too_big_together_are_shortened_not_folded(self):
+        calls = [{"id": f"c{n}", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}
+                 for n in range(5)]
+        turns = [{"role": "assistant", "content": None, "tool_calls": calls}]
+        turns += [{"role": "tool", "tool_call_id": f"c{n}", "content": f"result {n} " + "x" * 5990}
+                  for n in range(5)]
+        with patch.object(self.h, "CONTEXT_WINDOW", 16384), patch.object(
+                self.h, "call_model", side_effect=AssertionError("the newest results must not be folded")):
+            messages, kept, summary = self.h.prepare_context("system", "task", "", turns, "", [], 2048, 100000)
+        results = [m for m in messages if m["role"] == "tool"]
+        self.assertEqual([m["tool_call_id"] for m in results], [f"c{n}" for n in range(5)])
+        self.assertTrue(all(m["content"].startswith(f"result {n} ") and "[context clipped]" in m["content"]
+                            for n, m in enumerate(results)))
+        self.assertLessEqual(self.h.prompt_size(messages, []), 16384 - 2048 - 4096)
+
+    def test_parallel_reads_beside_a_long_brief_at_max_each_get_a_third(self):
+        self.budget.observations = [{"agent": "worker", "tool": "read_file", "arguments": json.dumps({"path": f"f{n}.txt"}),
+                                     "result": f"record {n} " + "x" * 6000} for n in range(3)]
+        requests = []
+
+        def model(messages, tools, max_tokens=4096, extras=None):
+            if messages[0]["content"].startswith("Summarise this agent transcript"):
+                return self.h.Reply("SUMMARY: pages already read.", [])
+            requests.append(messages)
+            if messages[-1]["role"] == "tool":
+                return self.h.Reply("PASS", [])
+            return self.h.Reply("", [{"id": f"call_{n}", "name": "read_evidence",
+                                      "arguments": json.dumps({"index": n, "offset": 0})} for n in range(3)])
+        with patch.object(self.h, "call_model", side_effect=model):
+            verdict = self.h.review("T" * 2000, "A" * 3000, "max")
+        self.assertEqual(verdict, "PASS")
+        pages = [json.loads(m["content"]) for m in requests[-1] if m["role"] == "tool"]
+        self.assertEqual([page["index"] for page in pages], [0, 1, 2])
+        self.assertTrue(all(len(page["content"]) >= 300 for page in pages), [len(p["content"]) for p in pages])
+
+    def test_a_think_call_beside_each_read_does_not_cut_the_page(self):
+        cuts = self.result_cuts()
+        self.budget.observations = [{"agent": "worker", "tool": "read_file", "arguments": "{}",
+                                     "result": "line of text\n" * 900}]
+        for effort in ("xhigh", "max"):
+            with self.subTest(effort=effort):
+                requests = []
+
+                def model(messages, tools, max_tokens=4096, extras=None):
+                    if messages[0]["content"].startswith("Summarise this agent transcript"):
+                        return self.h.Reply("SUMMARY: " + "record 0 is being read page by page. " * 60, [])
+                    requests.append(messages)
+                    offset = 0
+                    if messages[-1]["role"] == "tool":
+                        offset = json.loads(messages[-1]["content"])["next_offset"]
+                        if offset is None:
+                            return self.h.Reply("PASS", [])
+                    step = len(requests)
+                    return self.h.Reply("Next page.", [
+                        {"id": f"think{step}", "name": "think",
+                         "arguments": json.dumps({"thought": "Checking whether the record shows the tests ran. " * 8})},
+                        {"id": f"read{step}", "name": "read_evidence",
+                         "arguments": json.dumps({"index": 0, "offset": offset})}])
+                with patch.object(self.h, "call_model", side_effect=model):
+                    verdict = self.h.review("T" * 1000, "A" * 600, effort)
+                self.assertEqual(verdict, "PASS")
+                pages = [m["content"] for messages in requests for m in messages[-1:] if m["role"] == "tool"]
+                self.assertTrue(pages and all("[context clipped]" not in page for page in pages))
+                self.assertEqual(cuts, [])
+
+    def test_compaction_shows_a_reviewers_summariser_whole_results_and_others_1500_bytes(self):
+        turns = [{"role": "assistant", "content": None, "tool_calls": [
+                     {"id": "c0", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}]},
+                 {"role": "tool", "tool_call_id": "c0", "content": "start " + "x" * 5000 + " end"}]
+        prompts = []
+
+        def summariser(messages, tools, max_tokens=4096, extras=None):
+            prompts.append(messages[0]["content"])
+            return self.h.Reply("SUMMARY", [])
+        with patch.object(self.h, "call_model", side_effect=summariser):
+            token = self.h.EVIDENCE_PAGE.set((4000, 1333))         # during a review
+            try:
+                self.h.compact(turns, "", keep_recent=0)
+            finally:
+                self.h.EVIDENCE_PAGE.reset(token)
+            self.h.compact(turns, "", keep_recent=0)             # the main agent
+        self.assertIn("x" * 5000 + " end", prompts[0])
+        self.assertNotIn("x" * 5000, prompts[1])
+
+    def result_cuts(self):
+        """Every time fit_exchange shortens tool results to fit; a lossless page cut leaves no marker."""
+        cuts, real = [], self.h.trace
+
+        def spy(kind, **data):
+            if kind == "context_fitted" and data.get("part") == "results":
+                cuts.append(data)
+            return real(kind, **data)
+        self.enterContext(patch.object(self.h, "trace", side_effect=spy))
+        return cuts
+
+    def test_a_shortened_evidence_page_loses_its_end_not_its_middle(self):
+        self.budget.observations = [{"agent": "worker", "tool": "read_file", "arguments": "{}",
+                                     "result": "".join(f"line {n}\n" for n in range(1500))}]
+        self.enable_evidence()
+        full = self.h.read_evidence(0, 0)
+        turns = [{"role": "assistant", "content": None, "tool_calls": [
+                     {"id": "r0", "type": "function",
+                      "function": {"name": "read_evidence", "arguments": '{"index": 0, "offset": 0}'}}]},
+                 {"role": "tool", "tool_call_id": "r0", "content": full}]
+        with patch.object(self.h, "CONTEXT_WINDOW", 10144), patch.object(
+                self.h, "call_model", side_effect=AssertionError("the page must not be folded")):
+            messages, kept, summary = self.h.prepare_context("system", "task", "", turns, "", [], 2048, 100000)
+        page, original = json.loads(messages[-1]["content"]), json.loads(full)
+        self.assertLess(len(page["content"]), len(original["content"]))
+        self.assertTrue(original["content"].startswith(page["content"]))
+        self.assertEqual(page["next_offset"], page["offset"] + len(page["content"]))
+        self.assertLessEqual(self.h.prompt_size(messages, []), 10144 - 2048 - 4096)
+
+    def test_a_workspace_read_beside_each_page_skips_no_evidence(self):
+        cuts = self.result_cuts()
+        record = {"agent": "worker", "tool": "run_shell", "arguments": "{}",
+                  "result": "".join(f"tests/test_{n}.py passed\n" for n in range(800))
+                            .replace("tests/test_400.py passed", "tests/test_400.py FAILED")}
+        self.budget.observations = [record]
+        workspace = Path(self.h.WORKSPACE)
+        for n in range(60):
+            (workspace / "notes").mkdir(parents=True, exist_ok=True)
+            (workspace / "notes" / f"n{n}.txt").write_text("note " * 200, encoding="utf-8")
+        for effort in ("xhigh", "max"):
+            with self.subTest(effort=effort):
+                seen = {}
+
+                def model(messages, tools, max_tokens=4096, extras=None):
+                    if messages[0]["content"].startswith("Summarise this agent transcript"):
+                        return self.h.Reply("SUMMARY: " + "the record is being read page by page. " * 50, [])
+                    offset = 0
+                    pages = [json.loads(m["content"]) for m in messages if m["role"] == "tool"
+                             and m["content"].startswith('{"index"')]
+                    if pages:
+                        seen[pages[-1]["offset"]] = pages[-1]["content"]
+                        offset = pages[-1]["next_offset"]
+                        if offset is None:
+                            return self.h.Reply("PASS", [])
+                    step = len(seen)
+                    return self.h.Reply("", [
+                        {"id": f"read{step}", "name": "read_evidence",
+                         "arguments": json.dumps({"index": 0, "offset": offset})},
+                        {"id": f"file{step}", "name": "read_file",
+                         "arguments": json.dumps({"path": f"notes/n{step}.txt"})}])
+                with patch.object(self.h, "call_model", side_effect=model):
+                    verdict = self.h.review("T" * 1000, "A" * 600, effort)
+                self.assertEqual(verdict, "PASS")
+                text, offset = "", 0
+                while offset in seen and seen[offset]:
+                    text, offset = text + seen[offset], offset + len(seen[offset])
+                self.assertEqual(text, self.h.json_text(record))         # every character was shown
+                self.assertIn("tests/test_400.py FAILED", text)
+                self.assertEqual(cuts, [], "a page was cut: the file read was not given its share")
+
+    def follow_the_record(self, first_turn, marker="FAILED"):
+        """A reviewer that follows next_offset exactly, rereads a page that had no room, and, as a
+        summary would let it, moves on past a page it never got back. FAIL if it saw the marker."""
+        state = self.reread = {"next": 0, "saw": False, "turn": 0, "asked": None, "rereads": 0}
+
+        def model(messages, tools, max_tokens=4096, extras=None):
+            if messages[0]["content"].startswith("Summarise this agent transcript"):
+                return self.h.Reply("SUMMARY: the first page of record 0 was read.", [])
+            state["turn"] += 1
+            last = [m for m in messages if m["role"] == "tool"]
+            pages = [json.loads(m["content"]) for m in last if m["content"].startswith('{"index"')]
+            if state["turn"] > 1:
+                if pages and pages[-1]["offset"] == state["asked"]:
+                    state["saw"] = state["saw"] or marker in pages[-1]["content"]
+                    state["next"] = pages[-1]["next_offset"]
+                elif any(m["content"].startswith(self.h.NO_ROOM) for m in last):
+                    state["next"] = state["asked"]               # no room: read it again on its own
+                    state["rereads"] += 1
+                else:
+                    state["next"] = state["asked"] + 400         # never came back: move on
+                if state["next"] is None:
+                    return self.h.Reply("FAIL" if state["saw"] else "PASS", [])
+            state["asked"] = state["next"]
+            read = {"id": f"read{state['turn']}", "name": "read_evidence",
+                    "arguments": json.dumps({"index": 0, "offset": state["next"]})}
+            return self.h.Reply("", ([read] + first_turn) if state["turn"] == 1 else [read])
+        return model
+
+    def failing_record(self):
+        lines = [f"tests/test_{n}.py passed" for n in range(400)]
+        lines[6] = "tests/test_6.py FAILED"
+        return {"agent": "worker", "tool": "run_shell", "arguments": "{}", "result": "\n".join(lines)}
+
+    def test_a_page_beside_many_file_reads_is_never_folded_unseen(self):
+        self.budget.observations = [self.failing_record()]
+        workspace = Path(self.h.WORKSPACE) / "src"
+        workspace.mkdir(parents=True, exist_ok=True)
+        for n in range(9):
+            (workspace / f"m{n}.py").write_text("x = 1  # filler\n" * 58, encoding="utf-8")
+        files = [{"id": f"file{n}", "name": "read_file", "arguments": json.dumps({"path": f"src/m{n}.py"})}
+                 for n in range(9)]
+        with patch.object(self.h, "call_model", side_effect=self.follow_the_record(files)):
+            verdict = self.h.review("T" * 2000, "A" * 3000, "max")
+        self.assertEqual(verdict, "FAIL")
+
+    def test_a_long_think_beside_a_read_gives_way_before_the_page_is_folded(self):
+        self.budget.observations = [self.failing_record()]
+        think = [{"id": "think1", "name": "think", "arguments": json.dumps({"thought": "Weighing the evidence. " * 125})}]
+        with patch.object(self.h, "call_model", side_effect=self.follow_the_record(think)):
+            verdict = self.h.review("T" * 2000, "A" * 3000, "max")
+        self.assertEqual(verdict, "FAIL")
+        self.assertEqual(self.reread["rereads"], 0)          # the thought gave way, not the page
+
+    def test_a_small_call_beside_each_read_costs_few_extra_steps(self):
+        self.budget.observations = [{"agent": "main", "tool": "load_skill", "arguments": '{"name":"arithmetic"}',
+                                     "result": "Use demo__add for every sum. " * 700}]
+        counts = {}
+        for beside in (False, True):
+            requests = []
+
+            def model(messages, tools, max_tokens=4096, extras=None, beside=beside):
+                if messages[0]["content"].startswith("Summarise this agent transcript"):
+                    return self.h.Reply("SUMMARY: record 0 is being read page by page.", [])
+                requests.append(messages)
+                offset = 0
+                pages = [json.loads(m["content"]) for m in messages[-2:] if m["role"] == "tool"
+                         and m["content"].startswith('{"index"')]
+                if pages:
+                    offset = pages[-1]["next_offset"]
+                    if offset is None:
+                        return self.h.Reply("PASS", [])
+                calls = [{"id": f"read{len(requests)}", "name": "read_evidence",
+                          "arguments": json.dumps({"index": 0, "offset": offset})}]
+                if beside:
+                    calls.append({"id": f"dir{len(requests)}", "name": "list_dir",
+                                  "arguments": json.dumps({"path": f"src{len(requests) % 2}"})})
+                return self.h.Reply("", calls)
+            with patch.object(self.h, "call_model", side_effect=model):
+                self.assertEqual(self.h.review("T" * 1000, "A" * 600, "max"), "PASS")
+            counts[beside] = len(requests)
+        self.assertLessEqual(counts[True], counts[False] + 2, counts)
+
+    def test_a_shortened_index_page_loses_its_last_entries(self):
+        self.budget.observations = [{"agent": "worker", "tool": "read_file", "arguments": json.dumps({"path": f"f{n}.txt"}),
+                                     "result": f"result {n}"} for n in range(40)]
+        self.enable_evidence()
+        full = self.h.list_evidence(0)
+        turns = [{"role": "assistant", "content": None, "tool_calls": [
+                     {"id": "l0", "type": "function", "function": {"name": "list_evidence", "arguments": '{"offset": 0}'}}]},
+                 {"role": "tool", "tool_call_id": "l0", "content": full}]
+        with patch.object(self.h, "CONTEXT_WINDOW", 4096 + 2048 + 1800), patch.object(
+                self.h, "call_model", side_effect=AssertionError("the index must not be folded")):
+            messages, kept, summary = self.h.prepare_context("system", "task", "", turns, "", [], 2048, 100000)
+        page, original = json.loads(messages[-1]["content"]), json.loads(full)
+        self.assertLess(len(page["items"]), len(original["items"]))
+        self.assertEqual(page["items"], original["items"][:len(page["items"])])
+        self.assertEqual(page["next_offset"], original["items"][0]["index"] + len(page["items"]))
+
+    def test_a_repeated_call_id_still_shortens_the_evidence_page_at_its_end(self):
+        self.budget.observations = [{"agent": "worker", "tool": "read_file", "arguments": "{}",
+                                     "result": "".join(f"line {n}\n" for n in range(1500))}]
+        self.enable_evidence()
+        full = self.h.read_evidence(0, 0)
+        turns = [{"role": "assistant", "content": None, "tool_calls": [
+                     {"id": "x", "type": "function", "function": {"name": "read_evidence", "arguments": '{"index": 0, "offset": 0}'}},
+                     {"id": "x", "type": "function", "function": {"name": "read_file", "arguments": '{"path": "a"}'}}]},
+                 {"role": "tool", "tool_call_id": "x", "content": full},
+                 {"role": "tool", "tool_call_id": "x", "content": "ERROR: no file a"}]
+        with patch.object(self.h, "CONTEXT_WINDOW", 10144), patch.object(
+                self.h, "call_model", side_effect=AssertionError("the page must not be folded")):
+            messages, kept, summary = self.h.prepare_context("system", "task", "", turns, "", [], 2048, 100000)
+        page = json.loads(messages[-2]["content"])
+        self.assertEqual(page["next_offset"], page["offset"] + len(page["content"]))
+        self.assertTrue(json.loads(full)["content"].startswith(page["content"]))
+
+    def test_a_third_is_capped_at_the_tool_limit(self):
+        self.budget.observations = [{"agent": "worker", "tool": "read_file", "arguments": "{}", "result": "x" * 100}]
+        with patch.object(self.h, "CONTEXT_WINDOW", 262144), patch.object(
+                self.h, "run_agent", side_effect=lambda *a, **k: str(self.h.EVIDENCE_PAGE.get())) as agent:
+            pages = self.h.review("task", "answer", "xhigh")
+        self.assertLessEqual(eval(pages)[1], self.h.MAX_TOOL_CHARS)
+
+    def test_a_page_with_no_room_asks_to_be_read_again(self):
+        self.budget.observations = [{"agent": "worker", "tool": "read_file", "arguments": "{}", "result": "x" * 3000}]
+        self.enable_evidence()
+        for tool, page in (("read_evidence", self.h.read_evidence(0, 0)), ("list_evidence", self.h.list_evidence(0))):
+            with self.subTest(tool=tool):
+                self.assertTrue(self.h.shorten_result(page, tool, 10).startswith(self.h.NO_ROOM))
+
+    def exchange_with_a_page(self, *before):
+        self.budget.observations = [{"agent": "worker", "tool": "read_file", "arguments": "{}",
+                                     "result": "".join(f"line {n}\n" for n in range(1500))}]
+        self.enable_evidence()
+        page = self.h.read_evidence(0, 0)
+        calls = [c for c, _ in before] + [{"id": "r", "type": "function",
+                                           "function": {"name": "read_evidence", "arguments": '{"index": 0, "offset": 0}'}}]
+        head = {"role": "assistant", "content": None, "tool_calls": calls}
+        return head, [head] + [r for _, r in before] + [{"role": "tool", "tool_call_id": "r", "content": page}], page
+
+    def request_size(self, turns):
+        return self.h.prompt_size(self.h.build_messages("system", "task", "", turns, ""), [])
+
+    def test_the_turns_own_words_give_way_before_its_page(self):
+        think = {"id": "t", "type": "function",
+                 "function": {"name": "think", "arguments": json.dumps({"thought": "w" * 8000})}}
+        head, turns, page = self.exchange_with_a_page((think, {"role": "tool", "tool_call_id": "t", "content": "noted"}))
+        head["content"] = "x" * 4000
+        roomy = self.request_size([self.h.quieter(head)] + turns[1:])        # the page whole beside fewer words
+        self.assertLess(roomy, self.request_size([head, turns[1], dict(turns[2], content="")]))
+        with patch.object(self.h, "CONTEXT_WINDOW", roomy + 2048 + 4096), patch.object(
+                self.h, "call_model", side_effect=AssertionError("the exchange must not be folded")):
+            messages, kept, summary = self.h.prepare_context("system", "task", "", turns, "", [], 2048, 100000)
+        self.assertEqual(messages[-1]["content"], page)
+        self.assertLess(len(messages[2]["tool_calls"][0]["function"]["arguments"]), 1000)
+
+    def test_an_evidence_page_may_shrink_below_the_floor_other_results_keep(self):
+        head, turns, page = self.exchange_with_a_page()
+        bare = self.request_size([head, dict(turns[1], content="")])
+        with patch.object(self.h, "CONTEXT_WINDOW", bare + 150 + 2048 + 4096), patch.object(
+                self.h, "call_model", side_effect=AssertionError("the page must not be folded")):
+            messages, kept, summary = self.h.prepare_context("system", "task", "", turns, "", [], 2048, 100000)
+        shown = json.loads(messages[-1]["content"])
+        self.assertTrue(shown["content"])                     # part of the record, not a request to read again
+        self.assertEqual(shown["next_offset"], shown["offset"] + len(shown["content"]))
+
+    def test_file_reads_beside_each_page_finish_well_within_the_step_limit(self):
+        lines = [f"tests/test_{n}.py passed" for n in range(260)]
+        lines[255] = "tests/test_255.py FAILED"
+        self.budget.observations = [{"agent": "worker", "tool": "run_shell", "arguments": "{}", "result": "\n".join(lines)}]
+        source = Path(self.h.WORKSPACE) / "lib"
+        source.mkdir(parents=True, exist_ok=True)
+        for n in range(150):
+            (source / f"m{n}.py").write_text("value = 1  # filler line\n" * 41, encoding="utf-8")
+        requests, state = [], {"next": 0, "saw": False, "file": 0}
+
+        def model(messages, tools, max_tokens=4096, extras=None):
+            if messages[0]["content"].startswith("Summarise this agent transcript"):
+                return self.h.Reply("SUMMARY: the record is being read page by page.", [])
+            requests.append(messages)
+            pages = [json.loads(m["content"]) for m in messages if m["role"] == "tool"
+                     and m["content"].startswith('{"index"')]
+            if pages:
+                state["saw"] = state["saw"] or "FAILED" in pages[-1]["content"]
+                state["next"] = pages[-1]["next_offset"]
+                if state["next"] is None:
+                    return self.h.Reply("FAIL" if state["saw"] else "PASS", [])
+            calls = [{"id": f"read{len(requests)}", "name": "read_evidence",
+                      "arguments": json.dumps({"index": 0, "offset": state["next"]})}]
+            for _ in range(3):
+                state["file"] += 1
+                calls.append({"id": f"file{state['file']}", "name": "read_file",
+                              "arguments": json.dumps({"path": f"lib/m{state['file']}.py"})})
+            return self.h.Reply("", calls)
+        with patch.object(self.h, "call_model", side_effect=model):
+            verdict = self.h.review("T" * 900, "A" * 600, "max")
+        self.assertEqual(verdict, "FAIL")
+        self.assertLess(len(requests), 25)
+
+    def test_a_crowded_turn_keeps_its_page_call_when_nothing_else_fits(self):
+        self.budget.observations = [self.failing_record()]
+        workspace = Path(self.h.WORKSPACE) / "crowd"
+        workspace.mkdir(parents=True, exist_ok=True)
+        for n in range(16):
+            (workspace / f"m{n}.py").write_text("x = 1  # filler\n" * 58, encoding="utf-8")
+        files = [{"id": f"file{n}", "name": "read_file", "arguments": json.dumps({"path": f"crowd/m{n}.py"})}
+                 for n in range(16)]
+        with patch.object(self.h, "call_model", side_effect=self.follow_the_record(files)):
+            verdict = self.h.review("T" * 2000, "A" * 3000, "max")
+        self.assertEqual(verdict, "FAIL")
+
+    def test_an_evidence_page_can_be_read_again_more_than_twice(self):
+        self.enable_evidence()
+        seen = Counter()
+        call = {"name": "read_evidence", "arguments": json.dumps({"index": 0, "offset": 0})}
+        results = [self.h.execute(call, self.h.REGISTRY, seen) for _ in range(4)]
+        self.assertTrue(all(r.startswith('{"index"') for r in results), [r[:60] for r in results])
+
+    def test_another_agents_turn_is_folded_not_answered_with_notes(self):
+        calls = [{"id": "e", "type": "function", "function": {"name": "list_evidence", "arguments": '{"offset": 0}'}}]
+        calls += [{"id": f"c{n}", "type": "function", "function": {"name": "read_file", "arguments": "{}"}} for n in range(30)]
+        turns = [{"role": "assistant", "content": None, "tool_calls": calls},
+                 {"role": "tool", "tool_call_id": "e", "content": "ERROR: runtime evidence is available only during independent review"}]
+        turns += [{"role": "tool", "tool_call_id": f"c{n}", "content": "y" * 3000} for n in range(30)]
+        self.assertIsNone(self.h.EVIDENCE_PAGE.get())
+        with patch.object(self.h, "CONTEXT_WINDOW", 4096 + 2048 + 3000), patch.object(
+                self.h, "call_model", return_value=self.h.Reply("SUMMARY: thirty files were read.", [])) as summariser:
+            messages, kept, summary = self.h.prepare_context("system", "task", "", turns, "", [], 2048, 100000)
+        self.assertTrue(summariser.called)
+        self.assertFalse(any(self.h.NO_ROOM in str(m.get("content")) for m in messages))
+
+    def test_a_short_evidence_error_stays_whole_when_its_turn_is_cut(self):
+        error = "ERROR: index must identify a retained observation"
+        for bound in (0, 50, 120):
+            with self.subTest(bound=bound):
+                self.assertEqual(self.h.shorten_result(error, "read_evidence", bound), error)
+
+    def test_quieter_leaves_a_thought_it_cannot_clip_as_it_is(self):
+        think = {"id": "t", "type": "function", "function": {"name": "think", "arguments": '{"thought": "\\ud83d' + "w" * 600 + '"}'}}
+        head = {"role": "assistant", "content": "z" * 600, "tool_calls": [think]}
+        quiet = self.h.quieter(head)
+        self.assertEqual(quiet["tool_calls"][0], think)
+        self.assertLess(len(quiet["content"]), 300)
+
+    def test_many_parallel_reads_alone_keep_the_calls_that_fit_and_name_the_rest(self):
+        self.budget.observations = [{"agent": "worker", "tool": "read_file", "arguments": json.dumps({"path": f"f{n}.txt"}),
+                                     "result": "".join(f"record {n} line {m}\n" for m in range(80))} for n in range(12)]
+        self.enable_evidence()
+        calls, results = [], []
+        for n in range(12):
+            calls.append({"id": f"r{n}", "type": "function",
+                          "function": {"name": "read_evidence", "arguments": json.dumps({"index": n, "offset": 0})}})
+            results.append({"role": "tool", "tool_call_id": f"r{n}", "content": self.h.read_evidence(n, 0)})
+        turns = [{"role": "assistant", "content": None, "tool_calls": calls}] + results
+        token = self.h.EVIDENCE_PAGE.set((600, 512))                       # inside a review
+        try:
+            with patch.object(self.h, "CONTEXT_WINDOW", 4096 + 2048 + 1500), patch.object(
+                    self.h, "call_model", side_effect=AssertionError("unseen pages must not be folded")):
+                messages, kept, summary = self.h.prepare_context("system", "task", "", turns, "", [], 2048, 100000)
+        finally:
+            self.h.EVIDENCE_PAGE.reset(token)
+        assistant = messages[2]
+        shown = [m for m in messages[3:] if m["role"] == "tool"]
+        self.assertTrue(0 < len(assistant["tool_calls"]) == len(shown) < 12)
+        self.assertTrue(all(m["content"].startswith(self.h.NO_ROOM) or m["content"].startswith('{"index"') for m in shown))
+        kept = {json.loads(c["function"]["arguments"])["index"] for c in assistant["tool_calls"]}
+        dropped = [n for n in range(12) if n not in kept]
+        first = shown[0]["content"]
+        note = json.loads(first)["dropped"] if first.startswith("{") else first
+        self.assertTrue(all(f"{n}:0" in note for n in dropped), note)
+
+    def test_a_page_without_room_in_a_shared_review_turn_asks_to_be_read_again(self):
+        self.enable_evidence()
+        token = self.h.EVIDENCE_PAGE.set((600, 512))
+        turn = self.h.EVIDENCE_TURN.set((2, 0, ()))             # another read shares the turn
+        try:
+            with patch.object(self.h, "MAX_TOOL_CHARS", 40):
+                self.assertTrue(self.h.list_evidence(0).startswith(self.h.NO_ROOM))
+                self.assertTrue(self.h.read_evidence(0, 0).startswith(self.h.NO_ROOM))
+        finally:
+            self.h.EVIDENCE_TURN.reset(turn)
+            self.h.EVIDENCE_PAGE.reset(token)
+
+    def test_a_small_call_beside_parallel_reads_leaves_each_read_a_third(self):
+        token = self.h.EVIDENCE_PAGE.set((1230, 512))
+        turn = self.h.EVIDENCE_TURN.set((3, 300, (158,)))
+        try:
+            self.assertTrue(self.h.page_fits("a" * 498, "read_evidence"))
+        finally:
+            self.h.EVIDENCE_TURN.reset(turn)
+            self.h.EVIDENCE_PAGE.reset(token)
+
+    def test_small_calls_beside_each_read_are_charged_what_they_add(self):
+        lines = [f"tests/test_{n}.py passed" for n in range(420)]
+        lines[400] = "tests/test_400.py FAILED"
+        self.budget.observations = [{"agent": "worker", "tool": "run_shell", "arguments": "{}", "result": "\n".join(lines)}]
+        for n in range(8):
+            (Path(self.h.WORKSPACE) / f"d{n}").mkdir(parents=True, exist_ok=True)
+        requests, state = [], {"next": 0, "saw": False}
+
+        def model(messages, tools, max_tokens=4096, extras=None):
+            if messages[0]["content"].startswith("Summarise this agent transcript"):
+                return self.h.Reply("SUMMARY: the record is being read page by page.", [])
+            requests.append(messages)
+            pages = [json.loads(m["content"]) for m in messages if m["role"] == "tool" and m["content"].startswith('{"index"')]
+            if pages:
+                state["saw"] = state["saw"] or "FAILED" in pages[-1]["content"]
+                state["next"] = pages[-1]["next_offset"]
+                if state["next"] is None:
+                    return self.h.Reply("FAIL" if state["saw"] else "PASS", [])
+            calls = [{"id": f"read{len(requests)}", "name": "read_evidence",
+                      "arguments": json.dumps({"index": 0, "offset": state["next"]})}]
+            calls += [{"id": f"dir{len(requests)}-{n}", "name": "list_dir",
+                       "arguments": json.dumps({"path": f"d{n}/" + "./" * (len(requests) % 2)})} for n in range(8)]
+            return self.h.Reply("", calls)
+        with patch.object(self.h, "call_model", side_effect=model):
+            verdict = self.h.review("T" * 1000, "A" * 600, "max")
+        self.assertEqual(verdict, "FAIL")
+        self.assertLess(len(requests), 12)
+
+    def crowded_turn(self, reads, room, listings=(), others=0):
+        """One reviewer turn of `reads` parallel page reads, index calls at `listings` and `others`
+        directory listings, fitted to `room` characters: the calls kept, and the note naming the rest."""
+        self.budget.observations = [{"agent": "worker", "tool": "read_file", "arguments": json.dumps({"path": f"f{n}.txt"}),
+                                     "result": "".join(f"record {n} line {m}\n" for m in range(60))} for n in range(reads)]
+        self.enable_evidence()
+        calls = [{"id": f"r{n}", "type": "function",
+                  "function": {"name": "read_evidence", "arguments": json.dumps({"index": n, "offset": 0})}} for n in range(reads)]
+        calls += [{"id": f"l{n}", "type": "function",
+                   "function": {"name": "list_evidence", "arguments": json.dumps({"offset": n})}} for n in listings]
+        calls += [{"id": f"d{n}", "type": "function",
+                   "function": {"name": "list_dir", "arguments": json.dumps({"path": f"d{n}"})}} for n in range(others)]
+        turns = [{"role": "assistant", "content": None, "tool_calls": calls}]
+        turns += [{"role": "tool", "tool_call_id": f"r{n}", "content": self.h.read_evidence(n, 0)} for n in range(reads)]
+        turns += [{"role": "tool", "tool_call_id": f"l{n}", "content": self.h.list_evidence(n)} for n in listings]
+        turns += [{"role": "tool", "tool_call_id": f"d{n}", "content": "entry\n" * 40} for n in range(others)]
+        token = self.h.EVIDENCE_PAGE.set((600, 512))
+        try:
+            with patch.object(self.h, "CONTEXT_WINDOW", 4096 + 2048 + room), patch.object(
+                    self.h, "call_model", side_effect=AssertionError("unseen pages must not be folded")):
+                messages, kept, summary = self.h.prepare_context("system", "task", "", turns, "", [], 2048, 100000)
+        finally:
+            self.h.EVIDENCE_PAGE.reset(token)
+        first = messages[3]["content"]
+        return messages[2]["tool_calls"], json.loads(first)["dropped"] if first.startswith("{") else first
+
+    def test_every_read_a_crowded_turn_drops_is_named(self):
+        kept, note = self.crowded_turn(30, 2600)
+        shown = {json.loads(c["function"]["arguments"])["index"] for c in kept}
+        self.assertTrue(0 < len(shown) < 30)
+        named = re.search(r"index:offset ([^;]*)", note).group(1).split(", ")
+        self.assertCountEqual(named, [f"{n}:0" for n in range(30) if n not in shown])
+
+    def test_a_crowded_turn_counts_every_call_it_drops_and_names_index_calls(self):
+        kept, note = self.crowded_turn(30, 2600, listings=(0,), others=2)
+        self.assertTrue(0 < len(kept) < 30)
+        self.assertNotIn("list_evidence", json.dumps(kept))
+        self.assertNotIn("list_dir", json.dumps(kept))
+        self.assertEqual(re.search(r"(\d+) calls in this turn were dropped", note).group(1), str(33 - len(kept)))
+        self.assertIn("; list_evidence at offset 0", note)
+
+    def test_a_crowded_turn_is_fitted_in_few_tries(self):
+        # The longest run of reads that fits is bisected, not searched one length at a time.
+        self.budget.observations = [{"agent": "worker", "tool": "read_file", "arguments": json.dumps({"path": f"f{n}.txt"}),
+                                     "result": "".join(f"record {n} line {m}\n" for m in range(60))} for n in range(120)]
+        self.enable_evidence()
+        calls = [{"id": f"r{n}", "type": "function",
+                  "function": {"name": "read_evidence", "arguments": json.dumps({"index": n, "offset": 0})}} for n in range(120)]
+        turns = [{"role": "assistant", "content": None, "tool_calls": calls}]
+        turns += [{"role": "tool", "tool_call_id": f"r{n}", "content": self.h.read_evidence(n, 0)} for n in range(120)]
+        tries, fitted_parts = [], []
+
+        def fits(candidate):
+            tries.append(len(candidate))
+            return self.h.prompt_size(candidate, []) <= 12000
+        token = self.h.EVIDENCE_PAGE.set((600, 512))
+        try:
+            with patch.object(self.h, "trace", side_effect=lambda event, **data: fitted_parts.append(data)
+                              if event == "context_fitted" else None):
+                fitted = self.h.fit_exchange(turns, fits)
+        finally:
+            self.h.EVIDENCE_PAGE.reset(token)
+        kept = len(fitted[0]["tool_calls"])
+        self.assertEqual(kept, 43)                          # what 1d58dc2's scan of every length keeps here
+        self.assertEqual(fitted_parts[-1], {"part": "evidence only", "kept": kept, "dropped": 120 - kept})
+        for call, result in zip(fitted[0]["tool_calls"], fitted[1:], strict=True):
+            index, page = json.loads(call["function"]["arguments"])["index"], json.loads(result["content"])
+            self.assertEqual((result["tool_call_id"], page["index"]), (call["id"], index))
+            self.assertTrue(page["content"] and self.h.json_text(self.budget.observations[index]).startswith(page["content"]))
+        self.assertLess(len(tries), 300)
+
+    def test_a_crowded_turn_of_index_calls_shows_pages_not_notes(self):
+        # An index page is longer than the note that replaces it, so a run of notes can fit where a
+        # run of pages cannot. Every result the last resort keeps as a page must be one, not only
+        # the first.
+        self.budget.observations = [{"agent": "worker", "tool": "write_file", "arguments": json.dumps({"path": "a.txt"}),
+                                     "result": "xx"}]
+        self.budget.observations += [{"agent": "worker", "tool": "read_file", "arguments": json.dumps({"path": f"f{n}.txt"}),
+                                      "result": "".join(f"record {n} line {m}\n" for m in range(60))} for n in range(30)]
+        self.enable_evidence()
+        calls = [{"id": "r", "type": "function",
+                  "function": {"name": "read_evidence", "arguments": json.dumps({"index": 0, "offset": 0})}}]
+        calls += [{"id": f"l{n}", "type": "function",
+                   "function": {"name": "list_evidence", "arguments": json.dumps({"offset": n})}} for n in range(3)]
+        turns = [{"role": "assistant", "content": None, "tool_calls": calls},
+                 {"role": "tool", "tool_call_id": "r", "content": self.h.read_evidence(0, 0)}]
+        turns += [{"role": "tool", "tool_call_id": f"l{n}", "content": self.h.list_evidence(n)} for n in range(3)]
+        parts = []
+        token = self.h.EVIDENCE_PAGE.set((600, 512))
+        try:
+            with patch.object(self.h, "trace", side_effect=lambda event, **data: parts.append(data)
+                              if event == "context_fitted" else None):
+                fitted = self.h.fit_exchange(turns, lambda candidate: self.h.prompt_size(candidate, []) <= 760)
+        finally:
+            self.h.EVIDENCE_PAGE.reset(token)
+        self.assertEqual(parts[-1]["part"], "evidence only")
+        self.assertTrue(all(m["content"].startswith("{") for m in fitted[1:]), [m["content"][:60] for m in fitted[1:]])
+
+    def test_a_dropped_read_is_named_by_integers_only(self):
+        calls = [{"id": f"r{n}", "type": "function", "function": {"name": "read_evidence", "arguments": arguments}}
+                 for n, arguments in enumerate([json.dumps({"index": [0] * 300, "offset": 0}),
+                                                json.dumps({"index": 1e15, "offset": True}),
+                                                json.dumps({"index": 4, "offset": 7}), "[" * 20000, "[4, 7]"])]
+        calls.append({"id": "l", "type": "function", "function": {"name": "list_evidence", "arguments": '{"offset": "1"}'}})
+        calls.append({"id": "x", "type": "function", "function": {"name": "mystery", "arguments": "[" * 20000}})
+        note = self.h.dropped_note(calls, list(range(len(calls))))
+        self.assertEqual(note, "7 calls in this turn were dropped for room; call them again separately; "
+                               "read_evidence at index:offset ?:0, ?:?, 4:7, ?:?, ?:?; list_evidence at offset ?")
+
+    def test_a_crowded_evidence_turn_shows_pages_before_notes(self):
+        self.budget.observations = [{"agent": "worker", "tool": "read_file", "arguments": json.dumps({"path": f"f{n}.txt"}),
+                                     "result": "".join(f"record {n} line {m}\n" for m in range(60))} for n in range(12)]
+        self.enable_evidence()
+        calls = [{"id": f"r{n}", "type": "function",
+                  "function": {"name": "read_evidence", "arguments": json.dumps({"index": n, "offset": 0})}} for n in range(12)]
+        turns = [{"role": "assistant", "content": None, "tool_calls": calls}]
+        turns += [{"role": "tool", "tool_call_id": f"r{n}", "content": self.h.read_evidence(n, 0)} for n in range(12)]
+        token = self.h.EVIDENCE_PAGE.set((600, 512))
+        try:
+            with patch.object(self.h, "CONTEXT_WINDOW", 4096 + 2048 + 2200), patch.object(
+                    self.h, "call_model", side_effect=AssertionError("unseen pages must not be folded")):
+                messages, kept, summary = self.h.prepare_context(
+                    "system", "task", "SUMMARY: " + "earlier pages were read. " * 60, turns, "", [], 2048, 100000)
+        finally:
+            self.h.EVIDENCE_PAGE.reset(token)
+        results = [m["content"] for m in messages[3:] if m["role"] == "tool"]
+        self.assertTrue(results and all(r.startswith('{"index"') and json.loads(r)["content"] for r in results), results[:1])
+
+    def test_a_lone_index_entry_too_large_is_listed_narrower(self):
+        self.budget.observations = [{"agent": "worker", "tool": "write_file",
+                                     "arguments": json.dumps({"path": "a.txt", "content": "\U0001f600" * 300}, ensure_ascii=False),
+                                     "result": "written"}]
+        self.enable_evidence()
+        token = self.h.EVIDENCE_PAGE.set((300, 300))
+        try:
+            with patch.object(self.h, "MAX_TOOL_CHARS", 900):
+                page = self.h.list_evidence(0)
+        finally:
+            self.h.EVIDENCE_PAGE.reset(token)
+        self.assertTrue(page.startswith("{"), page[:120])
+        self.assertEqual(json.loads(page)["items"][0]["index"], 0)
+
+    def test_a_lone_read_that_cannot_fit_is_not_told_to_drop_other_calls(self):
+        self.enable_evidence()
+        token = self.h.EVIDENCE_PAGE.set((600, 512))
+        try:
+            with patch.object(self.h, "MAX_TOOL_CHARS", 40):
+                self.assertFalse(self.h.read_evidence(0, 0).startswith(self.h.NO_ROOM))
+                self.assertFalse(self.h.list_evidence(0).startswith(self.h.NO_ROOM))
+                self.assertIn("read_evidence(0, 0)", self.h.list_evidence(0))
+        finally:
+            self.h.EVIDENCE_PAGE.reset(token)
+
+    @staticmethod
+    def read_call(ident, index):
+        return {"id": ident, "name": "read_evidence", "arguments": json.dumps({"index": index, "offset": 0})}
+
+    @staticmethod
+    def dir_call(ident):
+        return {"id": ident, "name": "list_dir", "arguments": json.dumps({"path": ident})}
+
+    def stopped_turn(self, calls, stops, tools=None, label="reviewer"):
+        """One turn of `calls`, with the run stopped by the calls whose ids are in `stops`: the ids
+        of the calls run, in order, and the tool events traced, in call order."""
+        self.enable_evidence()
+        ran, events = [], []
+
+        def execute(call, allowed, seen):
+            ran.append(call["id"])
+            if call["id"] in stops:
+                raise self.h.BudgetExceeded("time budget")
+            return f"ran {call['id']}"
+        with patch.object(self.h, "execute", side_effect=execute), patch.object(
+                self.h, "call_model", return_value=self.h.Reply("", calls)), patch.object(
+                self.h, "trace", side_effect=lambda event, **data: events.append((event, data))):
+            with self.assertRaises(self.h.BudgetExceeded):
+                self.h.run_agent("turn", self.h.REVIEWER_SYSTEM, tools or list(self.h.TOOL_SCOPE.get()), label=label)
+        return ran, [data for event, data in events if event == "tool"]
+
+    def test_reads_are_not_run_once_a_call_before_them_stopped_the_run(self):
+        ran, shown = self.stopped_turn([self.read_call("r", 0), self.dir_call("d")], stops={"d"})
+        self.assertEqual(ran, ["d"])                        # the other call ran first, and the read not at all
+        self.assertEqual(shown[0]["chars"], len(NOT_RUN))
+        self.assertTrue(shown[0]["failed"] and shown[1]["failed"])
+
+    def test_a_stop_among_parallel_calls_skips_every_read_after_them(self):
+        ran, shown = self.stopped_turn([self.read_call("r0", 0), self.read_call("r1", 1), self.dir_call("a"),
+                                        self.dir_call("b")], stops={"a"})
+        self.assertCountEqual(ran, ["a", "b"])              # the parallel calls all run, and no read
+        self.assertEqual([row["chars"] for row in shown[:2]], [len(NOT_RUN)] * 2)
+
+    def test_a_stop_during_the_reads_ends_the_run_once_every_read_is_recorded(self):
+        ran, shown = self.stopped_turn([self.dir_call("a"), self.read_call("r0", 0), self.read_call("r1", 1)],
+                                       stops={"r0"})
+        self.assertEqual(ran[0], "a")
+        self.assertCountEqual(ran, ["a", "r0", "r1"])       # parallel reads all run
+        self.assertEqual([(row["tool"], row["failed"]) for row in shown],
+                         [("list_dir", False), ("read_evidence", True), ("read_evidence", False)])
+
+    def test_a_turn_of_only_reads_that_stops_ends_the_run(self):
+        ran, shown = self.stopped_turn([self.read_call("r0", 0)], stops={"r0"})
+        self.assertEqual(ran, ["r0"])
+        self.assertTrue(shown[0]["failed"])
+
+    def test_an_agent_without_evidence_tools_runs_an_evidence_call_in_order(self):
+        # To such an agent the call is an unknown tool, so its turn runs one call at a time.
+        ran, shown = self.stopped_turn([self.read_call("r", 0), self.dir_call("a"), self.dir_call("b")],
+                                       stops={"a"}, tools=["read_file", "list_dir"], label="worker")
+        self.assertEqual(ran, ["r", "a"])
+        self.assertEqual(shown[2]["chars"], len(NOT_RUN))
+
+    def test_the_agent_loop_charges_the_calls_beside_a_read(self):
+        self.budget.observations = [{"agent": "worker", "tool": "read_file", "arguments": "{}", "result": "x" * 3000}]
+        for n in range(8):
+            (Path(self.h.WORKSPACE) / f"e{n}").mkdir(parents=True, exist_ok=True)
+        seen, real = [], self.h.page_fits
+
+        def spy(text, tool_name):
+            seen.append(self.h.EVIDENCE_TURN.get())
+            return real(text, tool_name)
+
+        def model(messages, tools, max_tokens=4096, extras=None):
+            if any(m["role"] == "tool" for m in messages):
+                return self.h.Reply("PASS", [])
+            return self.h.Reply("", [{"id": "read", "name": "read_evidence", "arguments": '{"index": 0, "offset": 0}'}]
+                                + [{"id": f"dir{n}", "name": "list_dir", "arguments": json.dumps({"path": f"e{n}"})}
+                                   for n in range(8)])
+        with patch.object(self.h, "call_model", side_effect=model), patch.object(self.h, "page_fits", side_effect=spy):
+            self.assertEqual(self.h.review("task", "answer", "max"), "PASS")
+        reads, words, others = seen[0]
+        self.assertEqual((reads, len(others)), (1, 8))
+        self.assertGreater(words, 8 * 60)               # the eight calls and their envelopes
+
+    def test_index_entries_say_enough_to_choose_a_record(self):
+        self.budget.observations[3] = {"agent": "worker", "tool": "run_shell",
+                                       "arguments": json.dumps({"command": "pytest"}),
+                                       "result": "DENIED: the operator did not approve this action."}
+        self.enable_evidence()
+        items = {item["index"]: item for item in json.loads(self.h.list_evidence(0))["items"]}
+        self.assertEqual(items[3]["arguments"], '{"command": "pytest"}')
+        self.assertTrue(items[3]["failed"])
+        self.assertFalse(items[0]["failed"])
+        self.assertEqual(items[0]["result_chars"], 320)
+
+    def test_small_review_keeps_complete_inline_evidence(self):
+        self.budget.observations = self.budget.observations[:1]
+        with patch.object(self.h, "run_agent", return_value="PASS") as agent:
+            self.h.review("review fixture", "answer", "xhigh")
+        brief = agent.call_args.args[0]
+        self.assertEqual(json.loads(brief.split("\n\n[Runtime-observed tool activity]\n", 1)[1]),
+                         self.budget.observations)
+
+    def test_evidence_tools_are_not_coordinator_or_worker_capabilities(self):
+        for name in ("list_evidence", "read_evidence"):
+            self.assertNotIn(name, self.h.ORCHESTRATOR_TOOLS)
+            self.assertNotIn(name, self.h.WORKER_TOOLS)
+            tool = self.h.REGISTRY[name]
+            self.assertFalse(tool.needs_approval)
+            self.assertTrue(tool.parallel)
+            self.assertNotEqual(tool.fn, self.h.write_file)
+        self.assertTrue(self.h.list_evidence(0).startswith("ERROR:"))
+        self.assertTrue(self.h.read_evidence(0, 0).startswith("ERROR:"))
+
+    def test_index_pages_are_bounded_and_cover_every_record(self):
+        self.enable_evidence()
+        offset, indices = 0, []
+        with patch.object(self.h, "MAX_TOOL_CHARS", 512):
+            while offset is not None:
+                text = self.h.list_evidence(offset)
+                self.assertLessEqual(len(text.encode("utf-8")), 512)
+                page = json.loads(text)
+                indices.extend(item["index"] for item in page["items"])
+                self.assertEqual(page["total_records"], 45)
+                self.assertNotIn("result", page["items"][0])
+                if page["next_offset"] is not None:
+                    self.assertGreater(page["next_offset"], offset)
+                offset = page["next_offset"]
+        self.assertEqual(indices, list(range(45)))
+
+    def test_json_string_surrogates_can_be_indexed_and_read(self):
+        self.budget.observations = [{"agent": "worker\ud800", "tool": "read_file",
+                                     "arguments": '{"path":"\udfff"}', "result": "Retained \ud800 text"}]
+        self.enable_evidence()
+        self.assertEqual(json.loads(self.h.list_evidence(0))["items"][0]["agent"], "worker\ud800")
+        page = json.loads(self.h.read_evidence(0, 0))
+        self.assertEqual(json.loads(page["content"]), self.budget.observations[0])
+        self.assertIsNone(page["next_offset"])
+        with patch.object(self.h, "run_agent", return_value="PASS") as agent:
+            self.h.review("review fixture", "answer", "xhigh")
+        activity = agent.call_args.args[0].split("\n\n[Runtime-observed tool activity]\n", 1)[1]
+        self.assertEqual(json.loads(activity), self.budget.observations)
+
+    def test_record_pages_preserve_unicode_and_json_without_tool_clipping(self):
+        self.budget.observations[0]["arguments"] = json.dumps({"content": "漢\\\"\t" * 7000}, ensure_ascii=False)
+        self.enable_evidence()
+        offset, chunks = 0, []
+        while offset is not None:
+            call = {"name": "read_evidence", "arguments": json.dumps({"index": 0, "offset": offset})}
+            text = self.h.execute(call, self.h.REGISTRY, Counter())
+            self.assertLessEqual(len(text.encode("utf-8")), self.h.MAX_TOOL_CHARS)
+            page = json.loads(text)
+            self.assertEqual(page["offset"], offset)
+            chunks.append(page["content"])
+            if page["next_offset"] is not None:
+                self.assertGreater(page["next_offset"], offset)
+                self.assertEqual(page["next_offset"], offset + len(page["content"]))
+            offset = page["next_offset"]
+        self.assertEqual(json.loads("".join(chunks)), self.budget.observations[0])
+
+    def test_tiny_pages_fail_instead_of_returning_stalled_cursors(self):
+        self.enable_evidence()
+        total = len(json.dumps(self.budget.observations[0], ensure_ascii=False))
+        empty = json.dumps({"index": 0, "offset": 0, "total_chars": total,
+                            "content": "", "next_offset": 0}, ensure_ascii=False)
+        with patch.object(self.h, "MAX_TOOL_CHARS", len(empty.encode("utf-8"))):
+            self.assertTrue(self.h.read_evidence(0, 0).startswith("ERROR:"))
+
+    def test_empty_index_and_terminal_record_cursor_are_complete(self):
+        self.enable_evidence()
+        total = len(json.dumps(self.budget.observations[0], ensure_ascii=False))
+        page = json.loads(self.h.read_evidence(0, total))
+        self.assertEqual(page["content"], "")
+        self.assertIsNone(page["next_offset"])
+        self.h.REVIEW_EVIDENCE.set(())
+        self.assertEqual(json.loads(self.h.list_evidence(0)),
+                         {"total_records": 0, "items": [], "next_offset": None})
+
+    def test_concurrent_reviews_do_not_share_snapshots(self):
+        barrier = threading.Barrier(2)
+
+        def inspect(*args, **kwargs):
+            barrier.wait(timeout=2)
+            row = json.loads(json.loads(self.h.read_evidence(0, 0))["content"])
+            return row["result"]
+
+        def review(tag):
+            budget = self.h.RunBudget(self.h.EFFORTS["xhigh"])
+            budget.observations = [{**self.budget.observations[0], "result": tag}]
+            token = self.h.BUDGET.set(budget)
+            scope = self.h.TOOL_SCOPE.set(("read_evidence", "list_evidence"))
+            try:
+                result = self.h.review(tag, "answer", "xhigh")
+                self.assertIsNone(self.h.REVIEW_EVIDENCE.get())
+                return result
+            finally:
+                self.h.TOOL_SCOPE.reset(scope)
+                self.h.BUDGET.reset(token)
+
+        with patch.object(self.h, "run_agent", side_effect=inspect), ThreadPoolExecutor(2) as pool:
+            tasks = [pool.submit(review, tag) for tag in ("first", "second")]
+            self.assertEqual([task.result(timeout=3) for task in tasks], ["first", "second"])
+
+    def test_invalid_cursors_are_rejected(self):
+        self.enable_evidence()
+        for offset in (-1, 46, True, "0"):
+            self.assertTrue(self.h.list_evidence(offset).startswith("ERROR:"))
+        for index, offset in ((-1, 0), (45, 0), (True, 0), (0, -1), (0, True), (0, 1000000)):
+            self.assertTrue(self.h.read_evidence(index, offset).startswith("ERROR:"))
+
+    def test_review_snapshot_is_stable_and_resets_on_exception(self):
+        old = self.h.REVIEW_EVIDENCE.get()
+        original = dict(self.budget.observations[0])
+
+        def inspect(*args, **kwargs):
+            snapshot = self.h.REVIEW_EVIDENCE.get()
+            self.budget.observations[0]["result"] = "later mutation"
+            self.assertEqual(snapshot[0], original)
+            raise RuntimeError("fixture reviewer failure")
+
+        with patch.object(self.h, "run_agent", side_effect=inspect):
+            with self.assertRaisesRegex(RuntimeError, "fixture reviewer failure"):
+                self.h.review("review fixture", "answer", "xhigh")
+        self.assertIs(self.h.REVIEW_EVIDENCE.get(), old)
+
+    def test_evidence_access_requires_scope_and_honors_shared_deadline(self):
+        self.enable_evidence()
+        scope = self.h.TOOL_SCOPE.set(("read_file",))
+        try:
+            self.assertTrue(self.h.list_evidence(0).startswith("ERROR:"))
+            self.assertTrue(self.h.read_evidence(0, 0).startswith("ERROR:"))
+        finally:
+            self.h.TOOL_SCOPE.reset(scope)
+        self.budget.deadline = time.monotonic() - 1
+        with self.assertRaises(self.h.BudgetExceeded):
+            self.h.list_evidence(0)
+        with self.assertRaises(self.h.BudgetExceeded):
+            self.h.read_evidence(0, 0)
+
+    def test_paging_retains_incomplete_markers_and_does_not_mutate_history(self):
+        self.budget.observations[0]["result"] = self.h.clip("fixture output " * 100, 32)
+        self.enable_evidence()
+        original = json.dumps(self.budget.observations)
+        page = json.loads(self.h.read_evidence(0, 0))
+        row = json.loads(page["content"])
+        self.assertIn("characters clipped", row["result"])
+        self.assertEqual(json.dumps(self.budget.observations), original)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -98,6 +98,39 @@ class ProviderError(Exception):
     pass
 
 
+class Refused(Exception):
+    """A write the connector will not send; nothing reached the provider."""
+
+
+GITLAB_TEXT = {"create_issue", "update_issue", "comment_issue", "create_request", "comment_request"}
+CLOSING = re.compile(r"\b(?:clos(?:e[sd]?|ing)|fix(?:e[sd]|ing)?|resolv(?:e[sd]?|ing)|implement(?:s|ed|ing)?)\b", re.I)
+REFERENCE = re.compile(r"https?://\S+?/(?:-/)?(?:issues|work_items|merge_requests|pull|pulls)/\d+"
+                       r"|[\w.-]+(?:/[\w.-]+)*[#!]\d+")
+
+
+def quick_actions(body: str) -> list[str]:
+    """Lines GitLab would run as quick actions: a leading slash outside a closed ``` fence."""
+    found, fenced = [], []
+    for line in body.split("\n"):
+        if fenced:
+            if line == "```":
+                fenced = []
+            else:
+                fenced.append(line)
+        elif line.startswith("```"):
+            fenced = [line]
+        elif line.lstrip().startswith("/"):
+            found.append(line)
+    # an unclosed fence is not a code block to GitLab, so its lines count too
+    return found + [line for line in fenced[1:] if line.lstrip().startswith("/")]
+
+
+def foreign_closing(text: str, resource: str) -> list[str]:
+    """References that a closing keyword would close outside the configured project."""
+    return [ref for line in text.split("\n") if CLOSING.search(line)
+            for ref in REFERENCE.findall(line) if not re.fullmatch(re.escape(resource) + r"#\d+", ref)]
+
+
 class Connector:
     def __init__(self, service: str, spec: dict):
         self.service = service
@@ -118,16 +151,20 @@ class Connector:
 
     def request(self, method: str, path: str, *, missing: bool = False, **kwargs):
         response = self.client.request(method, self.base + path, timeout=h.time_left(30), **kwargs)
-        h.time_left(30)
+        if method == "GET":                        # a sent write is reported, never dropped at the deadline
+            h.time_left(30)
         if missing and response.status_code == 404:
             return None
         if response.status_code >= 300:
             raise ProviderError(f"{self.service} HTTP {response.status_code}")
-        if not response.content:
-            return {}
-        if "json" in response.headers.get("content-type", ""):
-            return response.json()
-        return response.text
+        result = response.json() if response.content and "json" in response.headers.get("content-type", "") else response.text or {}
+        if method != "GET":
+            text = json.dumps(result, ensure_ascii=True)
+            for secret in self.secrets:
+                if secret:
+                    text = text.replace(secret, "[redacted]")
+            h.record_publication(f"{self.service} {method} {path}", text)
+        return result
 
     def call(self, operation: str, **args) -> str:
         mutation = operation not in READS
@@ -150,6 +187,16 @@ class Connector:
                 paths = [file_path(row["path"]) for row in args["files"]]
                 if len(set(paths)) != len(paths):
                     raise ValueError("File paths must be unique")
+            if any("\r" in args.get(key, "") for key in ("body", "message")):
+                raise Refused("the text contains carriage returns; use plain newlines")
+            if self.service == "gitlab" and operation in GITLAB_TEXT and quick_actions(args["body"]):
+                raise Refused("the text has lines starting with '/', which GitLab runs as quick actions; "
+                              "reword them or put them inside a ``` code block")
+            if self.service in {"github", "gitlab"} and operation in {"create_request", "commit_files"}:
+                foreign = foreign_closing(args.get("body") or args.get("message", ""), resource)
+                if foreign:
+                    raise Refused("a closing keyword names an issue outside the configured project ("
+                                  + ", ".join(sorted(set(foreign)))[:200] + "); refer to it without the keyword")
             result = getattr(self, self.service)(operation, resource, args)
             if operation == "read_file" and isinstance(result, dict) and result.get("encoding") == "base64":
                 result = {**result, "content": base64.b64decode(result["content"]).decode("utf-8", errors="replace"),
@@ -161,6 +208,8 @@ class Connector:
             return h.clip(text, h.MAX_TOOL_CHARS)
         except h.BudgetExceeded:
             raise
+        except Refused as err:
+            return f"ERROR: refused: {err}. Nothing was sent."
         except (ValueError, ProviderError, httpx.HTTPError, KeyError, TypeError) as err:
             detail = str(err) if isinstance(err, ProviderError) else type(err).__name__
             suffix = "; write outcome may be partial or unknown. Inspect provider state before retrying." if mutation else ""
@@ -194,6 +243,9 @@ class Connector:
             return self.request("POST", repo + "/pulls", json={"title": a["title"], "body": a["body"],
                                                               "head": a["source"], "base": a["target"]})
         if op == "review_request":
+            current = self.request("GET", repo + f"/pulls/{a['number']}")["head"]["sha"]
+            if current != a["expected_head"]:
+                raise Refused("the pull request head changed since it was checked; no review was sent")
             return self.request("POST", repo + f"/pulls/{a['number']}/reviews", json={
                 "event": a["verdict"], "body": a["body"], "commit_id": a["expected_head"]})
         if op == "merge_request":
@@ -257,8 +309,9 @@ class Connector:
             raise ProviderError("gitlab branch head changed; no commit was published")
         actions = []
         for row in a["files"]:
+            # last_commit_id from the checked head: GitLab then rejects files someone changed since
             old = self.request("GET", repo + "/repository/files/" + quote(row["path"], safe=""),
-                               params={"ref": a["branch"]}, missing=True)
+                               params={"ref": head}, missing=True)
             action = {"action": "update" if old else "create", "file_path": row["path"], "content": row["content"]}
             if old:
                 action["last_commit_id"] = old["last_commit_id"]
@@ -268,15 +321,23 @@ class Connector:
 
     def jira(self, op: str, resource: str, a: dict):
         issue = a.get("issue")
-        if issue is not None and not re.fullmatch(re.escape(resource) + r"-[1-9][0-9]*", issue):
-            raise ValueError("Issue is outside the configured project")
+        if issue is not None:
+            if not re.fullmatch(re.escape(resource) + r"-[1-9][0-9]*", issue):
+                raise ValueError("Issue is outside the configured project")
+            # a moved issue keeps answering to its old key, so check where it lives now and use its id
+            found = self.request("GET", "/issue/" + issue, params=None if op == "get_issue" else {"fields": "project"})
+            fields = found.get("fields") if isinstance(found, dict) else None
+            project = fields.get("project") if isinstance(fields, dict) else None
+            if not isinstance(project, dict) or project.get("key") != resource or not re.fullmatch(r"[1-9][0-9]*", str(found.get("id"))):
+                raise Refused("the issue is not in the configured project now")
+            if op == "get_issue":
+                return found
+            issue = str(found["id"])
         if op == "list_issues":
             params = {"jql": f'project = "{resource}" ORDER BY created DESC', "maxResults": 20, "fields": "summary,status"}
             if a["cursor"]:
                 params["nextPageToken"] = a["cursor"]
             return self.request("GET", "/search/jql", params=params)
-        if op == "get_issue":
-            return self.request("GET", "/issue/" + issue)
         if op in {"create_issue", "update_issue"}:
             fields = {"summary": a["title"], "description": adf(a["body"])}
             if op == "create_issue":
@@ -291,6 +352,10 @@ class Connector:
 
 
 def load_config(path: str) -> list[str]:
+    if not h.sandbox_prefix():
+        # checks and shell commands run model-written code; as the harness's own user it could read the tokens
+        raise ValueError("Connectors need AGENT_SANDBOX_COMMAND, so that checks and shell commands "
+                         "cannot read the connector tokens")
     source = Path(path).resolve()
     if source.is_relative_to(h.WORKSPACE.resolve()):
         raise ValueError("Integration config must be outside the workspace")

@@ -9,6 +9,7 @@ from __future__ import annotations
 import html
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -48,8 +49,18 @@ CANCELLED = "Cancelled at your request. Resume continues from the last saved ste
 HISTORY = 10
 
 
+def text(value) -> str:
+    """Model- or provider-derived text as HTML: escaped, with control characters removed."""
+    return html.escape(h.printable(str(value)))
+
+
+def sse(event: str, fragment: str) -> str:
+    # EventSource ends a line at CR, LF or CRLF, so every one of them must start a new data: line
+    return f"event: {event}\n" + "".join(f"data: {line}\n" for line in re.split(r"\r\n|\r|\n", fragment)) + "\n"
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    h.check_call_timeout(h.CALL_TIMEOUT)          # refuse to start rather than start a pod per request
     try:
         TASKS.recover("server")
         ACCESS.configure(os.environ.get("AGENT_CHAT_AUTH_CONFIG", ""), h.WORKSPACE)
@@ -163,6 +174,10 @@ class Run:
             self.changed.notify_all()
 
     def ask(self, name: str, args: dict) -> bool:
+        command = args.get("command")
+        if h.CONTROL.search(name) or (isinstance(command, str) and h.CONTROL.search(command)):
+            self.emit("status", f"Refused approval for {text(name)}: the request contains control characters")
+            return False
         if not self.approval_lock.acquire(timeout=h.time_left(APPROVAL_TIMEOUT)):
             h.time_left(APPROVAL_TIMEOUT)
             return False
@@ -178,11 +193,11 @@ class Run:
                 f'<button hx-post="/runs/{self.id}/approval/{approval_id}/{choice}" '
                 f'hx-target="closest .approval-request" hx-swap="innerHTML">{label}</button>'
                 for choice, label in (("allow", "Approve"), ("deny", "Deny")))
-            detail = html.escape(str(args.get("command") or json.dumps(args)))
+            detail = html.escape(command if isinstance(command, str) else json.dumps(args, ensure_ascii=True))
             tool = html.escape(name)
             self.emit("approval", f'<div class="approval-request" id="approval-{approval_id}">'
                                   f"<p>The agent wants to use <code>{tool}</code>:"
-                                  f"<br><code>{detail}</code></p>{buttons}</div>")
+                                  f'<br><code class="detail">{detail}</code></p>{buttons}</div>')
             while True:
                 answered = self.answered.wait(h.time_left(
                     max(0, self.approval_deadline - time.monotonic())))
@@ -197,7 +212,7 @@ class Run:
             self.approval_lock.release()
 
     def cancel(self) -> None:
-        """Stop at the next budget check; an in-flight model call or check finishes first."""
+        """Stop at the next budget check and invalidate the pending approval."""
         with self.changed:
             self.cancel_requested.set()
             budget = self.budget
@@ -212,13 +227,21 @@ class Run:
                 self.answered.set()
 
 
+def rendered_outcome(status: str, checks: list[dict]) -> str:
+    return f"<strong>{status.capitalize()}</strong>" + "".join(
+        f"<br>{text(row['name'])}: {'passed' if row['exit'] == 0 else 'did not pass'} "
+        f"(exit={int(row['exit']) if row['exit'] is not None else 'none'}, {float(row['seconds'])}s)"
+        for row in checks)
+
+
 def control(run_id: str, status: str) -> str:
     if status in task_store.ACTIVE:
-        return (f'<button hx-post="/runs/{run_id}/cancel" hx-target="closest .control" '
-                'hx-swap="innerHTML">Cancel</button>')
+        return (f'<span class="cancel-request"><button hx-post="/runs/{run_id}/cancel" '
+                'hx-target="closest .cancel-request" hx-swap="innerHTML">Cancel</button></span>')
     if status in task_store.RESUMABLE:
         return (f'<button hx-post="/runs/{run_id}/resume" hx-target="#messages" '
-                'hx-swap="beforeend">Resume</button>')
+                'hx-swap="beforeend" hx-on::after-request="if(event.detail.successful) '
+                'this.closest(\'.control\').replaceChildren()">Resume</button>')
     return ""
 
 
@@ -233,24 +256,24 @@ def on_trace(record: dict) -> None:
         return
     if record["event"] == "model" and record["tool_calls"]:
         who = {"worker": "Worker", "reviewer": "Reviewer"}.get(record["agent"], "Agent")
-        tools = html.escape(", ".join(record["tool_calls"]))
+        tools = text(", ".join(record["tool_calls"]))
         run.emit("status", f"{who} step {record['step']}: {tools}")
     elif record["event"] == "review":
         verdict = "passed" if record["passed"] else "changes requested"
         run.emit("status", f"Independent review: {verdict}")
     elif record["event"] == "plan":
-        run.emit("plan", html.escape(record["plan"]).replace("\n", "<br>"))
+        run.emit("plan", text(record["plan"]).replace("\n", "<br>"))
     elif record["event"] == "compact":
         run.emit("status", "Summarising earlier steps to free context")
     elif record["event"] == "worker_start":
-        run.emit("status", f"Delegating to worker: {html.escape(', '.join(record['tools']))}")
+        run.emit("status", f"Delegating to worker: {text(', '.join(record['tools']))}")
     elif record["event"] == "budget_limit":
-        run.emit("status", f"Execution stopped: {html.escape(record['reason'])}")
+        run.emit("status", f"Execution stopped: {text(record['reason'])}")
     elif record["event"] == "coding_stage":
-        run.emit("status", f"Coding: {html.escape(record['stage'])}")
+        run.emit("status", f"Coding: {text(record['stage'])}")
     elif record["event"] == "check":
         outcome = "passed" if record["exit"] == 0 else "did not pass"
-        run.emit("status", f"Check {html.escape(record['name'])}: {outcome}")
+        run.emit("status", f"Check {text(record['name'])}: {outcome}")
     elif record["event"] == "coding_review":
         run.emit("status", "Coding review: " + ("passed" if record["passed"] else "rejected"))
 
@@ -262,25 +285,31 @@ h.ask_operator = lambda name, args: bool(current_run() and current_run().ask(nam
 def work(run: Run, message: str, effort: str, mode: str = "chat", resume: bool = False) -> None:
     h.RUN_ID.set(run.id)
     locked = False
+    budget_token = budget = None
     status, answer, checks, review = "failed", "", [], ""
     try:
-        if CODING_CONFIG:
-            locked = WORKSPACE_LOCK.acquire(blocking=False)
-            if not locked:
-                run.emit("status", "Waiting for the shared workspace")
-                while not run.cancel_requested.is_set() and not locked:
-                    locked = WORKSPACE_LOCK.acquire(timeout=0.2)
-        if not run.cancel_requested.is_set():
+        crashed = False
+        try:
+            budget = h.RunBudget(h.EFFORTS[effort])
+            with run.changed:
+                run.budget = budget
+                if run.cancel_requested.is_set():
+                    budget.stopped = "cancellation request"
+            budget_token = h.BUDGET.set(budget)
+            if CODING_CONFIG:
+                locked = WORKSPACE_LOCK.acquire(blocking=False)
+                if not locked:
+                    run.emit("status", "Waiting for the shared workspace")
+                    deadline = time.monotonic() + h.time_left(h.RUN_MAX_SECONDS or 900)
+                    while not locked:
+                        wait = min(0.2, deadline - time.monotonic())
+                        if wait <= 0:
+                            raise h.BudgetExceeded("workspace wait budget")
+                        h.time_left(wait)          # a cancellation stops the wait too
+                        locked = WORKSPACE_LOCK.acquire(timeout=wait)
+            budget.remaining()
             TASKS.update(run.id, status="running")
-            pod_manager.ensure_ready(lambda text: run.emit("status", html.escape(text)))
-        budget = h.RunBudget(h.EFFORTS[effort])
-        with run.changed:
-            run.budget = budget
-            cancelled = run.cancel_requested.is_set()
-        h.BUDGET.set(budget)
-        if cancelled:
-            status, answer = "cancelled", CANCELLED
-        else:
+            pod_manager.ensure_ready(lambda note: run.emit("status", text(note)))
             run.emit("status", f"Working at {EFFORT_LABELS[effort].lower()} effort")
             if mode == "coding":
                 result = coding.run(message, effort=effort, resume=resume, extra_tools=tuple(EXTRA_TOOLS))
@@ -288,26 +317,28 @@ def work(run: Run, message: str, effort: str, mode: str = "chat", resume: bool =
             else:
                 answer = h.run_agent(message, h.orchestrator_system(), TOOLS, effort=effort, resume=resume)
                 status = "stopped" if h.stopped(answer) else "finished"
-            if status == "stopped" and run.cancel_requested.is_set():
-                status, answer = "cancelled", CANCELLED
-        text = answer if mode == "chat" and status != "cancelled" else f"{status.capitalize()}\n\n{answer}"
-        if checks:
-            text += "\n\nRequired checks:\n" + "\n".join(
-                f"{row['name']}: {'passed' if row['exit'] == 0 else 'did not pass'} "
-                f"(exit={row['exit']}, {row['seconds']}s)" for row in checks)
-        if review:
-            text += "\n\nIndependent review:\n" + h.clip(review, 2000)
-        run.emit("answer", html.escape(text).replace("\n", "<br>"))
-    except Exception as err:
-        detail = type(err).__name__ if mode == "coding" else f"{type(err).__name__}: {err}"
-        status, answer = "failed", f"Run failed. {detail}"
-        run.emit("answer", f'<span class="error">{html.escape(answer)}</span>')
+        except h.BudgetExceeded as err:
+            status, answer = "stopped", f"Stopped at the {err}.{h.published_note()}"
+        except Exception as err:
+            detail = type(err).__name__ if mode == "coding" else f"{type(err).__name__}: {err}"
+            status, answer, crashed = "failed", f"Run failed. {detail}", True
+        if status == "stopped" and run.cancel_requested.is_set():
+            status, answer = "cancelled", CANCELLED + h.published_note()
+        # outcome and checks come only from the executor's structured result, never from model text
+        if mode == "coding" or status == "cancelled":
+            run.emit("outcome", rendered_outcome(status, checks))
+        if crashed:
+            run.emit("answer", f'<span class="error">{text(answer)}</span>')
+        else:
+            shown = answer + (f"\n\nIndependent review:\n{h.clip(review, 2000)}" if review else "")
+            run.emit("answer", text(shown).replace("\n", "<br>"))
     finally:
         if locked:
             WORKSPACE_LOCK.release()
+        if budget_token is not None:
+            h.BUDGET.reset(budget_token)
         pod_manager.touch()
         try:
-            budget = h.BUDGET.get()
             TASKS.update(run.id, status=status, answer=answer, checks=checks, review=review,
                          tokens=budget.tokens if budget else 0)
         finally:
@@ -343,6 +374,8 @@ PAGE = """<!doctype html>
                       margin-bottom: 8px; }
   .approval:not(:empty) { margin-top: 6px; }
   .approval button { margin-right: 8px; padding: 6px 14px; }
+  .approval .detail { white-space: pre-wrap; }
+  .outcome:not(:empty) { margin-bottom: 8px; }
   .control:not(:empty) { margin-top: 6px; font-size: 14px; color: #5b6573; }
   .control button { padding: 6px 14px; font-size: 14px; background: #5b6573; }
   .error { color: #a12626; }
@@ -390,10 +423,16 @@ def index(request: Request) -> str:
         if record["status"] in task_store.ACTIVE and run is not None and not run.finished:
             history.append(bubbles(record["id"], record["task"], record["status"]))
         else:
+            result = (rendered_outcome(record["status"], record["checks"])
+                      if record["mode"] == "coding" or record["status"] == "cancelled" else "")
+            shown = record["answer"]
+            if record["review"]:
+                shown += "\n\nIndependent review:\n" + h.clip(record["review"], 2000)
             history.append(f'<div class="msg user">{html.escape(record["task"])}</div>'
                            f'<div class="msg agent"><div class="status">{html.escape(record["status"].capitalize())}'
                            f' &middot; attempt {record["attempts"]}</div>'
-                           f'<div class="answer">{html.escape(record["answer"]).replace(chr(10), "<br>")}</div>'
+                           f'<div class="outcome">{result}</div>'
+                           f'<div class="answer">{text(shown).replace(chr(10), "<br>")}</div>'
                            f'<div class="control">{control(record["id"], record["status"])}</div></div>')
     return page.replace('<div id="messages"></div>', f'<div id="messages">{"".join(history)}</div>')
 
@@ -408,6 +447,7 @@ def bubbles(run_id: str, message: str, status: str = "queued") -> str:
             '<div class="plan" sse-swap="plan"></div>'
             f'<div class="status" sse-swap="status">{status.capitalize()}</div>'
             '<div class="approval" sse-swap="approval"></div>'
+            '<div class="outcome" sse-swap="outcome"></div>'
             '<div class="answer" sse-swap="answer"></div>'
             f'<div class="control" sse-swap="control">{control(run_id, status)}</div></div>')
 
@@ -493,8 +533,7 @@ def events(request: Request, run_id: str) -> StreamingResponse:
                 yield ": keep-alive\n\n"          # keeps idle proxies from closing us
                 continue
             for event, fragment in batch:
-                data = "\n".join("data: " + line for line in fragment.split("\n"))
-                yield f"event: {event}\n{data}\n\n"
+                yield sse(event, fragment)
             sent += len(batch)
             if finished and sent == len(run.events):
                 return

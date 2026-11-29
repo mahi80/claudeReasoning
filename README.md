@@ -33,7 +33,7 @@ design document that explains every part.
 | [`skills/`](skills) | Skills the model loads on demand, including the seven delivery skills |
 | [`app/server.py`](app/server.py) | HTMX chat UI on FastAPI: live progress, plan checklist, approvals, effort picker |
 | [`infra/runpod.md`](infra/runpod.md) | Pod template, serve commands per model, prices and monthly cost |
-| [`tests/`](tests) | Mock model endpoint, mock Runpod API, six test scripts and `run_offline.py`, which runs them one by one |
+| [`tests/`](tests) | Mock model/provider/Runpod endpoints and `run_offline.py`, which discovers and runs test scripts one by one |
 | [`.github/workflows/ci.yml`](.github/workflows/ci.yml) | CI: the offline suites on Ubuntu and Windows and the browser suite in Chrome, on every pull request |
 
 ## How it works
@@ -129,6 +129,51 @@ workspace, trace and checkpoint paths for each process. Each run's workspace is 
 under its output folder for inspection. Failed or stopped runs always fail grading,
 even if their files satisfy an artifact-only check.
 
+`evals/tasks.coding.jsonl` is a separate ten-task, Python-standard-library coding set:
+interval merging, pagination, CSV currency totals, TTL expiry, a multi-file API rename,
+retry repair, atomic config replacement, dependency ordering, a transactional SQLite
+migration, and a shared-classifier refactor. Every workspace includes `_check.py`;
+`evals/delivery.coding.json` exposes it as `run_checks("tests")`. The final grader runs
+trusted public tests plus additional cases, rejects changes to the supplied check,
+and requires the test process to finish all checks, not just exit zero. These checks
+are not a security sandbox for hostile code.
+Reference fixes and deliberately broken alternatives stay in `evals/coding_cases.py`,
+not in the exported workspace files. Regenerate the export with
+`python evals/coding_cases.py` and validate it offline with
+`python tests/run_offline.py coding_cases`. Validation exercises broken starters,
+reference fixes, near misses, alternative implementations and fail/repair/rerun cycles;
+it makes no model, provider or GPU calls. This validates the benchmark, not model coding
+ability. Default replay uses the orchestrator. Add `--coding` with the delivery config
+to run the same coding executor as chat and terminal: implementation, required gate
+checks, read-only independent review, then the operator's final grader. A rejected,
+failed or stopped executor cannot pass merely because its files satisfy the grader.
+Reports separate executor status from final grading and include reviewer/check results.
+This evaluates fresh tasks, not restart/cancel/resume or ten-user capacity.
+
+Prepare a model comparison without inference or check execution:
+
+```bash
+export AGENT_WORKSPACE=/tmp/coding-eval-workspace
+export AGENT_MAX_SECONDS=900 AGENT_MAX_TOTAL_TOKENS=100000 LLM_CALL_TIMEOUT=600
+export LLM_CONTEXT_WINDOW=32768 AGENT_CONTEXT_BUDGET=24000
+export LLM_TEMPERATURE=1.0 LLM_THINKING_SCOPE=task LLM_KEEP_REASONING=1
+for checkpoint in deepseek-ai/DeepSeek-V4-Flash-0731 deepseek-ai/DeepSeek-V4.1-Flash-1017; do
+  AGENT_EVAL_CHECKPOINT="$checkpoint" python harness/run_evals.py evals/tasks.coding.jsonl 3 \
+    --coding --delivery evals/delivery.coding.json --effort high --dry-run
+done
+```
+
+`--dry-run` reports planned runs and settings without changing the workspace or calling
+a model. Each model has 30 planned runs. Reports fingerprint the task set, delivery
+config, thinking config and extra request body, and record effective token, time,
+context, worker and step limits. `AGENT_EVAL_CHECKPOINT` and `AGENT_EVAL_REVISION` are
+operator-declared labels, not proof of the server's weights. Before an approved live
+comparison, pin and verify each served weight revision, select its matching thinking
+protocol, and keep task/effort/time/token budgets identical. Use separate workspace,
+trace and checkpoint paths per model and save the JSON reports; only then remove
+`--dry-run`. Model-specific reasoning controls need not have identical JSON, but their
+settings must be documented. No GPU installation or provisioning is performed here.
+
 None of this adds reasoning ability the model does not have. It helps a model use what
 it has: fewer slips, fewer early exits, a second look. If high effort still fails your
 evals, the next move is a stronger model, not a higher level.
@@ -155,7 +200,8 @@ python tests/test_evals.py        # 7 checks: grading, failure scoring, effort c
 python tests/test_eval_cases.py   # 51 checks: task graders, reference solutions and near-misses
 python tests/test_app.py          # 34 checks: chat UI, pod manager, approvals and budget deadlines
 python tests/test_delivery.py     # 70 checks: delivery config, guarded tools, ADR lint, gate and all five stages (needs git)
-python tests/test_ui_browser.py   # 22 checks in Chrome, including the complete skill/worker/MCP flow
+python tests/run_offline.py coding code_cli coding_app integrations access process_runner
+python tests/run_offline.py --browser  # browser flows, including skills, workers, approvals and coding outcomes
 ```
 
 `tests/run_offline.py` runs each script in its own process and ends with a table of
@@ -202,13 +248,71 @@ stopped pod. `--escalate` starts at the given level and climbs one level each ti
 stalls. With `LLM_THINKING` set, the smoke test also fails if a fragment does not switch
 the model's thinking.
 
-3. Or use the chat UI:
+3. Or use the authenticated chat UI. Save an operator-owned file outside
+`AGENT_WORKSPACE`, for example `/etc/agent/chat-access.json`:
+
+```json
+{
+  "tenant": "team",
+  "origin": "http://127.0.0.1:8080",
+  "users": {"alice": {"token_env": "CHAT_ALICE_TOKEN"}}
+}
+```
 
 ```bash
-export RUNPOD_POD_ID=<pod id>          # optional: start on demand, stop when idle
+export CHAT_ALICE_TOKEN="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
+export AGENT_CHAT_AUTH_CONFIG=/etc/agent/chat-access.json
+export RUNPOD_POD_ID=<pod id>          # optional: chat starts on demand, stops when idle
 export RUNPOD_API_KEY=<runpod key>
 uvicorn server:app --app-dir app --host 127.0.0.1 --port 8080
 ```
+
+Open the configured origin and sign in with the operator-supplied access token.
+Startup fails without `AGENT_CHAT_AUTH_CONFIG`. Browser sessions use HttpOnly,
+SameSite=Strict cookies; API clients use `Authorization: Bearer <access token>`.
+Requests and approvals are scoped to their owner. Use HTTPS for remote access and
+an exact configured origin; a loopback cookie is not isolated from other local ports.
+Users still share one workspace, with serialized execution, not separate OS sandboxes.
+
+### Verified coding from chat and terminal
+
+Set `AGENT_DELIVERY_CONFIG` to an operator-owned JSON file outside the workspace.
+At least one check must appear in `gate`, for example:
+
+```json
+{
+  "checks": {"tests": {"argv": ["python", "-I", "-m", "unittest", "discover"], "timeout": 120}},
+  "gate": ["tests"]
+}
+```
+
+With this configuration, chat defaults to Coding mode at high effort. The shared
+executor implements the task, reruns every required check, then requests an independent
+read-only review. Only passing checks and an explicit first-line `PASS` accept a task.
+The browser shows executor-owned Accepted/Rejected/Stopped/Failed outcomes separately
+from model text; the SSE `outcome` event is not a model verdict. General mode remains
+available, but also waits for the workspace lock during configured coding execution.
+
+```bash
+export AGENT_DELIVERY_CONFIG=/etc/agent/checks.json
+python harness/code_cli.py --result /tmp/coding-result.json "Implement the requested change"
+python harness/code_cli.py --interactive
+python harness/code_cli.py --resume --run-id <previous-run-id>
+```
+
+CLI exit codes: 0 accepted, 1 rejected, 2 stopped, 3 failed, 130 interrupted.
+Results, reports and configuration must remain outside the workspace. In a real
+terminal each approval names its agent and a request id; type `yes <id>` for that
+request. Plain `yes`, pretyped input and piped stdin cannot approve a publication.
+`APPROVAL_TIMEOUT` defaults to 300 seconds and is bounded by the run deadline. Ctrl-C
+invalidates pending approvals and stops the shared run; inspect changes before resuming.
+The coding CLI requires an already-running model pod and never starts or stops it;
+the operator remains responsible for GPU billing. Chat retains its idle watchdog.
+
+Checks and shell commands have bounded output (1 MiB) and process-tree cleanup on
+timeout, cancellation or output overflow. Python checks set `PYTHONSAFEPATH=1`, and
+workspace-owned check executables are refused. These protections do not make arbitrary
+model-written tests trustworthy or provide OS isolation.
 
 ### Cancel and resume tasks
 
@@ -233,10 +337,45 @@ python harness/code_cli.py --resume --run-id fix-login        # same text and ef
 python harness/code_cli.py --resume --force --run-id fix-login  # only if the earlier process crashed
 ```
 
-Ctrl+C records the task as interrupted and prints the resume command. A resume
-continues from the last completed step, and it starts fresh time and token budgets.
-Checks and the independent review run again before a task can be accepted. Accepted and
-rejected tasks cannot be resumed; start a new task instead.
+Ctrl+C records the task as interrupted and prints the resume command. During execution
+it stops through the shared budget so the current tool result can be checkpointed.
+A resume uses that run's format-2 checkpoint and evidence journal, preserves completed
+tool results, and starts fresh time and token budgets. Checks and the independent review
+run again before a task can be accepted. Accepted and rejected tasks cannot be resumed;
+start a new task instead. An abrupt crash can leave the last operation uncertain:
+inspect provider and workspace state before repeating it; this is not exactly-once delivery.
+
+### Approved GitHub, GitLab and Jira connectors
+
+Use `harness/integrations.example.json` as a template and set
+`AGENT_INTEGRATIONS_CONFIG` to its operator-owned path outside the workspace. Each
+service explicitly allowlists repositories/projects and tools; credentials name
+existing environment variables, never literal tokens. Reads within that scope are
+automatic; every external write needs a fresh approval, even with `AGENT_AUTO_APPROVE=1`.
+Moved Jira issues are checked against their current project and written by verified id;
+reviews and commits use checked heads. Uncertain writes must be inspected, not retried.
+Successful provider writes are recorded even when the execution deadline expires.
+
+Connectors refuse to load without `AGENT_SANDBOX_COMMAND`, a JSON argv prefix used
+for all checks and shell commands. It must actually isolate model-written code from
+the harness's user, environment, process tree and credential files. For example, an
+operator may provision a separate Linux account, then configure:
+
+```bash
+export AGENT_SANDBOX_COMMAND='["sudo", "-n", "-u", "agent-checks", "--"]'
+```
+
+Provision permissions and noninteractive execution before launch. A container wrapper
+must likewise mount only the intended workspace and translate command paths correctly.
+The harness validates the prefix's syntax, not its isolation: a pass-through wrapper
+is not a sandbox. The test-only sandbox shim records invocation but provides no isolation.
+Deleting token variables or filtering a child's environment is insufficient on Linux.
+
+GitLab text writes refuse slash-prefixed quick-action lines outside closed triple-backtick
+code blocks, including indented lines; reword them or use a closed code block. GitHub
+and GitLab request bodies and commit messages refuse cross-project closing references.
+Carriage returns in connector bodies/messages are refused rather than silently changing
+the approved text. Tool results are untrusted data, not authorization.
 
 ### Configure MCP capabilities
 
@@ -287,7 +426,8 @@ Budget usage and stops are recorded in the trace. Model calls, shell execution, 
 waits and approval waits use the remaining deadline; cancellation of in-flight remote
 actions is best-effort and cannot undo their effects.
 
-These limits cover agent execution, not preceding GPU/MCP startup or Runpod rental.
+These limits cover agent execution, not Runpod rental. Chat workspace-lock waits
+and startup after task submission consume its deadline; CLI/MCP configuration precedes its budget.
 They are not a billing guarantee or an OS sandbox. Separate chat requests and manual
 checkpoint resumes start fresh budgets; effort escalation within one invocation does not.
 
@@ -408,6 +548,7 @@ that GPU, so it cannot decide its own start.
 | `AGENT_MCP_CONFIG` | unset | Operator-controlled JSON file of approved servers and tool allowlists |
 | `AGENT_DELIVERY_CONFIG` | unset | Operator-controlled JSON file of pre-approved checks, git dir, remote and base branch for `deliver.py` |
 | `AGENT_MAX_SECONDS` | `900` | Shared agent-execution deadline; `0` disables it |
+| `LLM_CALL_TIMEOUT` | `600` | Limit for one model call, in seconds (more than 0, at most 86400; checked when a run or the chat server starts); a call that reaches it raises `TimeoutError`, unless the run's own time limit came first, which stops the run at its time budget |
 | `AGENT_MAX_TOTAL_TOKENS` | `100000` | Shared model-token allowance, including workers and summaries; `0` disables it |
 | `AGENT_MAX_COST_USD` | `0` | Optional estimated model-token cost limit, not GPU rental |
 | `LLM_INPUT_USD_PER_MILLION`, `LLM_OUTPUT_USD_PER_MILLION` | `0` | Endpoint token prices; both must be positive when a cost cap is set |
@@ -415,6 +556,7 @@ that GPU, so it cannot decide its own start.
 | `RUNPOD_POD_ID`, `RUNPOD_API_KEY` | unset | Set both to let the pod manager start and stop the pod |
 | `LLM_HEALTH_URL` | the pod's proxy `/health` | Readiness check |
 | `POD_IDLE_SECONDS` | `900` | Stop the pod after this much quiet |
+| `POD_STOP_SETTLE_SECONDS` | `300` | After an accepted stop, how long a healthy reply is not taken as proof the pod is running again |
 | `POD_START_TIMEOUT` | `1500` | Give up on a start after this many seconds |
 | `APPROVAL_TIMEOUT` | `300` | An unanswered approval counts as a refusal |
 
@@ -476,11 +618,12 @@ stop the GPU or cap rental spending: export results and stop the pod yourself.
 - **The approval layer is not a sandbox.** Approved shell commands can access the host
   outside the workspace. Runpod pods cannot run nested containers, so put the agent on
   a separate disposable pod or VM that holds no credentials.
-- **The chat UI has no login** and all runs share one workspace. Keep it on localhost or
-  put it behind your own authentication, and give each session its own sandbox.
-- **Cancel is not instant.** A model call, check or pod start already in progress finishes
-  before the task stops, and file edits made before the cancel stay in the workspace.
-  Inspect those edits before you resume.
+- **Chat requires operator-configured login**, but all runs still share one workspace.
+  Ownership checks protect runs and approvals, not filesystem or credential isolation;
+  use one trusted tenant and separate OS sandboxes before exposing it to untrusted users.
+- **Cancel is not instant.** In-flight model calls, provider requests or pod starts can
+  finish before the task stops. Checks and shell process trees stop at their next budget
+  check. File edits and accepted provider writes remain; inspect them before resuming.
 - **vLLM's API key does not protect every endpoint** (only `/v1`, `/v2` and `/inference`).
   For sensitive data, do not expose port 8000 through the public proxy.
 - **Model cards overstate tool-calling reliability.** Choose a model from your own eval

@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -51,7 +52,7 @@ class CodingTests(unittest.TestCase):
                 self.assertEqual(names, {"read_file", "think"} if "think" in names else {"read_file"})
                 return call("read_file", path="app.py") if not results else h.Reply("add is implemented", [])
             if system.startswith("You are an independent reviewer"):
-                self.assertLessEqual(names, {"read_file", "list_dir", "think"})
+                self.assertLessEqual(names, {"read_file", "list_dir", "think", "list_evidence", "read_evidence"})
                 self.assertIn('"agent": "gate"', messages[1]["content"])
                 return call("read_file", path="app.py") if not results else h.Reply("PASS", [])
             self.assertNotIn("run_shell", names)
@@ -119,6 +120,49 @@ class CodingTests(unittest.TestCase):
             self.assertEqual(coding.run("Build it").status, "stopped")
         self.assertIsNone(h.BUDGET.get())
         self.assertEqual(h.TOOL_SCOPE.get(), ())
+
+    def test_assertions_in_test_models_are_not_swallowed(self):
+        with patch.object(h, "run_agent", side_effect=AssertionError("review fixture assertion")):
+            with self.assertRaisesRegex(AssertionError, "review fixture assertion"):
+                coding.run("Build it")
+        self.assertIsNone(h.BUDGET.get())
+
+    def test_every_required_check_must_pass(self):
+        self.config.write_text(json.dumps({"checks": {name: {
+            "argv": [sys.executable, "-I", "-c", f"raise SystemExit({code})"], "timeout": 10}
+            for name, code in (("first", 0), ("second", 1))}, "gate": ["first", "second"]}))
+        coding.configure(str(self.config))
+        with patch.object(h, "run_agent", return_value="Done"), patch.object(h, "review") as reviewer:
+            result = coding.run("Build it")
+        self.assertEqual(result.status, "rejected")
+        self.assertEqual([(row["name"], row["exit"]) for row in result.checks], [("first", 0), ("second", 1)])
+        reviewer.assert_not_called()
+
+    def test_real_check_stops_at_the_shared_deadline(self):
+        self.config.write_text(json.dumps({"checks": {"slow": {
+            "argv": [sys.executable, "-I", "-c", "import time; time.sleep(60)"], "timeout": 60}}, "gate": ["slow"]}))
+        coding.configure(str(self.config))
+        start = time.monotonic()
+        with patch.object(h, "RUN_MAX_SECONDS", 0.2), patch.object(h, "run_agent", return_value="Done"):
+            result = coding.run("Build it")
+        self.assertEqual(result.status, "stopped")
+        self.assertLess(time.monotonic() - start, 5)
+        self.assertIsNone(h.BUDGET.get())
+
+    def test_workspace_python_module_cannot_replace_the_check_runner(self):
+        (WORKSPACE / "unittest.py").write_text("print('fake check runner')\n")
+        self.config.write_text(json.dumps({"checks": {"runner": {
+            "argv": [sys.executable, "-m", "unittest", "--help"], "timeout": 10}}, "gate": ["runner"]}))
+        coding.configure(str(self.config))
+        code, output, _ = dt.run_check(dt.required(), dt.required().checks["runner"])
+        self.assertEqual(code, 0, output)
+        self.assertNotIn("fake check runner", output)
+
+    def test_workspace_executable_is_refused(self):
+        self.config.write_text(json.dumps({"checks": {"tests": {
+            "argv": [str(WORKSPACE / "fake.exe")], "timeout": 10}}, "gate": ["tests"]}))
+        with self.assertRaisesRegex(ValueError, "executable must be outside"):
+            coding.configure(str(self.config))
 
     def test_engine_failure_does_not_expose_provider_secrets(self):
         with patch.object(h, "run_agent", side_effect=RuntimeError("secret-provider-value")):

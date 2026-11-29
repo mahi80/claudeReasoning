@@ -41,7 +41,10 @@ class TaskStore:
         self.root.mkdir(parents=True, exist_ok=True)
         target = self.path(record["id"])
         draft = target.with_name(f".{record['id']}.{uuid.uuid4().hex}.tmp")
-        draft.write_text(json.dumps(record, ensure_ascii=True), encoding="utf-8")
+        with draft.open("w", encoding="utf-8") as stream:
+            json.dump(record, stream, ensure_ascii=True)
+            stream.flush()
+            os.fsync(stream.fileno())
         os.replace(draft, target)
 
     def get(self, task_id: str) -> dict | None:

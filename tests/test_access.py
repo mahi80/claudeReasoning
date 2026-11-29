@@ -49,6 +49,9 @@ class AccessConfigTests(unittest.TestCase):
         inside.write_text(json.dumps(self.config))
         with self.assertRaises(ValueError):
             self.access.configure(str(inside), FIXTURE.workspace)
+        roundabout = FIXTURE.workspace / ".." / FIXTURE.workspace.name   # the workspace, written another way
+        with self.assertRaises(ValueError):
+            self.access.configure(str(inside), roundabout)
 
     def test_exact_single_tenant_configuration(self):
         for config in ([], {}, {**self.config, "tenants": {}}, {**self.config, "tenant": "../team"},

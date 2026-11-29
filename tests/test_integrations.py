@@ -15,8 +15,10 @@ TMP = tempfile.TemporaryDirectory(prefix="integrations-tests-")
 STATE = Path(TMP.name)
 WORKSPACE = STATE / "workspace"
 WORKSPACE.mkdir()
+SANDBOX_LOG = STATE / "sandbox.log"
+SANDBOX = json.dumps([sys.executable, str(ROOT / "tests" / "sandbox_shim.py"), str(SANDBOX_LOG)])
 os.environ.update(AGENT_WORKSPACE=str(WORKSPACE), AGENT_TRACE=str(STATE / "trace.jsonl"),
-                  AGENT_CHECKPOINTS=str(STATE / "checkpoints"), LLM_API_KEY="EMPTY",
+                  AGENT_CHECKPOINTS=str(STATE / "checkpoints"), LLM_API_KEY="EMPTY", AGENT_SANDBOX_COMMAND=SANDBOX,
                   TEST_GITHUB_TOKEN="test-github-secret", TEST_GITLAB_TOKEN="test-gitlab-secret",
                   TEST_JIRA_TOKEN="test-jira-secret", TEST_JIRA_USER="test@example.invalid")
 sys.path.insert(0, str(ROOT / "harness"))
@@ -54,7 +56,11 @@ class IntegrationTests(unittest.TestCase):
         if self.response:
             return self.response(request)
         path = request.url.path
-        if request.method == "GET" and "/git/ref/" in path:
+        if request.method == "GET" and path.startswith("/rest/api/3/issue/"):
+            data = {"id": "10012", "key": "PROJ-12", "fields": {"project": {"key": "PROJ"}}}
+        elif request.method == "GET" and path == "/repos/team/repo/pulls/12":
+            data = {"head": {"sha": SHA}}
+        elif request.method == "GET" and "/git/ref/" in path:
             data = {"object": {"sha": SHA}}
         elif request.method == "GET" and "/git/commits/" in path:
             data = {"tree": {"sha": "b" * 40}}
@@ -276,11 +282,170 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(self.requests, [])
         self.assertEqual(h.REGISTRY[name].parameters["properties"]["resource"]["enum"], ["team/repo"])
 
+    def test_moved_jira_issues_are_refused_for_reads_and_writes(self):
+        self.response = lambda request: httpx.Response(200, json={
+            "id": "10012", "key": "OTHER-1", "fields": {"project": {"key": "OTHER"}}})
+        with patch.object(h, "ask_operator", return_value=True):
+            for operation in ("get_issue", "update_issue", "comment_issue", "list_transitions", "transition_issue"):
+                with self.subTest(operation=operation):
+                    self.assertIn("not in the configured project", self.execute("jira", operation))
+        self.assertEqual(len(self.requests), 5)
+        self.assertTrue(all(request.method == "GET" for request in self.requests))
+
+    def test_jira_writes_and_transitions_use_verified_numeric_id(self):
+        with patch.object(h, "ask_operator", return_value=True):
+            for operation, suffix in (("update_issue", ""), ("comment_issue", "/comment"),
+                                      ("list_transitions", "/transitions"), ("transition_issue", "/transitions")):
+                with self.subTest(operation=operation):
+                    self.assertFalse(self.execute("jira", operation).startswith("ERROR"))
+                    self.assertEqual(self.requests[-2].method, "GET")
+                    self.assertEqual(self.requests[-2].url.path, "/rest/api/3/issue/PROJ-12")
+                    self.assertEqual(self.requests[-1].url.path, "/rest/api/3/issue/10012" + suffix)
+
+    def test_github_review_rejects_a_changed_head_before_posting(self):
+        self.response = lambda request: httpx.Response(200, json={"head": {"sha": "f" * 40}})
+        with patch.object(h, "ask_operator", return_value=True):
+            self.assertIn("head changed", self.execute("github", "review_request"))
+        self.assertEqual(len(self.requests), 1)
+        self.assertEqual(self.requests[0].method, "GET")
+
+    def test_gitlab_file_reads_pin_the_checked_head(self):
+        with patch.object(h, "ask_operator", return_value=True):
+            self.assertFalse(self.execute("gitlab", "commit_files").startswith("ERROR"))
+        files = [r for r in self.requests if r.method == "GET" and "/repository/files/" in r.url.path]
+        self.assertEqual([r.url.params["ref"] for r in files], [SHA])
+
+    def test_successful_write_at_deadline_is_recorded_before_stopping(self):
+        budget = h.RunBudget(h.EFFORTS["low"])
+        def respond(request):
+            budget.deadline = 0
+            return httpx.Response(201, json={"number": 123})
+        self.response = respond
+        with patch.object(h, "ask_operator", return_value=True), patch.object(h, "BUDGET") as context:
+            context.get.return_value = budget
+            result = self.execute("github", "create_issue")
+            self.assertIn("123", result)
+            self.assertIn("123", h.published_note())
+            with self.assertRaises(h.BudgetExceeded):
+                self.execute("github", "create_issue")
+        self.assertEqual(len(self.requests), 1)
+        records = [json.loads(line) for line in h.TRACE_FILE.read_text().splitlines()]
+        self.assertTrue(any(row["event"] == "published" and "123" in row["result"] for row in records))
+
+    def test_completed_write_is_checkpointed_when_next_call_stops(self):
+        budget = h.RunBudget(h.EFFORTS["low"])
+        def respond(request):
+            budget.deadline = 0
+            return httpx.Response(201, json={"number": 456})
+        self.response = respond
+        task = "deadline publication checkpoint"
+        name = "github__create_issue"
+        calls = [{"id": f"call-{n}", "name": name, "arguments": json.dumps(self.arguments("github", "create_issue"))}
+                 for n in range(2)]
+        token = h.BUDGET.set(budget)
+        try:
+            with patch.object(h, "ask_operator", return_value=True), patch.object(h, "call_model", return_value=h.Reply("", calls)):
+                answer = h.run_agent(task, "fixture", [name], effort="low")
+            self.assertIn("456", answer)
+            state = json.loads(h.checkpoint_file(task).read_text())
+            results = [turn["content"] for turn in state["turns"] if turn["role"] == "tool"]
+            self.assertIn("456", results[0])
+            self.assertIn("stopped", results[1])
+        finally:
+            h.BUDGET.reset(token)
+        self.assertEqual(len(self.requests), 1)
+
     def test_shared_budget_deadline_still_stops_network_calls(self):
         with patch.object(h, "time_left", side_effect=h.BudgetExceeded("time budget")):
             with self.assertRaises(h.BudgetExceeded):
                 i.CLIENTS[0].call("list_issues", **self.arguments("github", "list_issues"))
         self.assertEqual(self.requests, [])
+
+    def test_connectors_are_refused_without_a_valid_sandbox(self):
+        for sandbox, reason in (("", "Connectors need AGENT_SANDBOX_COMMAND"), ("[]", "JSON list"),
+                                ('"sudo"', "JSON list"), ('["sudo", 1]', "JSON list"), ("{", "")):
+            with self.subTest(sandbox=sandbox), patch.object(h, "SANDBOX", sandbox):
+                with self.assertRaisesRegex(ValueError, reason):
+                    self.load()
+                self.assertEqual(i.REGISTERED, set())
+                self.assertFalse(any("__" in name for name in h.REGISTRY))
+
+    def test_shell_commands_run_through_the_sandbox(self):
+        SANDBOX_LOG.unlink(missing_ok=True)
+        direct = [sys.executable, "-c", "print('direct')"]
+        with patch.object(h, "AUTO_APPROVE", True):
+            self.assertIn("sandboxed", h.run_shell("echo sandboxed"))
+            with patch.object(h, "read_only_args", return_value=direct):
+                self.assertIn("direct", h.run_shell("cat notes.txt"))
+        commands = [json.loads(line) for line in SANDBOX_LOG.read_text().splitlines()]
+        self.assertEqual(commands, [h.shell_argv("echo sandboxed"), direct])
+
+    def test_gitlab_quick_actions_are_refused_in_every_text_write(self):
+        commands = ("/approve", "/merge", "/move other/project", "/rebase", "/unapprove", "/close",
+                    "/assign @someone", "/label ~admin", "/target_branch other", "/submit_review", "/copy_metadata !1",
+                    "/clone other/project", "/promote", "/award :+1:", "/draft", "/ready", "/spend 1h")
+        placements = ("{}", "Looks good.\n{}", "  {}", "Intro\n```\n/fine\n```\n{}",
+                      "```\n{}", "~~~\n{}\n~~~", "```\n```\n{}", "````\n{}\n````", "```\n{}\n``` ")
+        with patch.object(h, "ask_operator", return_value=True):
+            for operation in sorted(i.GITLAB_TEXT):
+                for command in commands:
+                    for placement in placements:
+                        body = placement.format(command)
+                        with self.subTest(operation=operation, body=body):
+                            result = self.execute("gitlab", operation, self.arguments("gitlab", operation) | {"body": body})
+                            self.assertIn("quick actions", result)
+                            self.assertIn("Nothing was sent", result)
+        self.assertEqual(self.requests, [])
+
+    def test_gitlab_text_with_slashes_in_code_blocks_or_mid_line_is_sent(self):
+        bodies = ("Run it:\n```sh\n/usr/bin/env python app.py\n```\nDone.", "See src/app.py and a/b paths",
+                  "Ratio is 1/2", "```\n/merge\n```")
+        with patch.object(h, "ask_operator", return_value=True):
+            for body in bodies:
+                with self.subTest(body=body):
+                    result = self.execute("gitlab", "comment_request", self.arguments("gitlab", "comment_request") | {"body": body})
+                    self.assertFalse(result.startswith("ERROR"), result)
+                    self.assertEqual(json.loads(self.requests[-1].content)["body"], body)
+
+    def test_github_slash_lines_are_ordinary_text(self):
+        with patch.object(h, "ask_operator", return_value=True):
+            result = self.execute("github", "comment_issue", self.arguments("github", "comment_issue") | {"body": "/merge"})
+        self.assertFalse(result.startswith("ERROR"), result)
+
+    def test_carriage_returns_in_written_text_are_refused(self):
+        with patch.object(h, "ask_operator", return_value=True):
+            for service, operation, key in (("gitlab", "comment_issue", "body"), ("github", "create_request", "body"),
+                                            ("jira", "comment_issue", "body"), ("gitlab", "commit_files", "message")):
+                with self.subTest(service=service, operation=operation):
+                    arguments = self.arguments(service, operation) | {key: "Fine\r/merge"}
+                    self.assertIn("carriage returns", self.execute(service, operation, arguments))
+        self.assertEqual(self.requests, [])
+
+    def test_closing_keywords_cannot_close_issues_in_other_projects(self):
+        cases = {"github": ("Fixes other/repo#3", "Closes team/other#1", "resolves https://github.example/other/repo/issues/9",
+                            "Implements #1, fixes evil/repo#2", "closing: other/repo#4"),
+                 "gitlab": ("Closes other/project#3", "Fixes group/sub/other#1", "Resolves project#2",
+                            "Closes https://gitlab.example/other/project/-/issues/7", "fixed group/repo#1 and other/x#2",
+                            "Implementing other/project!4")}
+        with patch.object(h, "ask_operator", return_value=True):
+            for service, texts in cases.items():
+                for text in texts:
+                    for operation, key in (("create_request", "body"), ("commit_files", "message")):
+                        with self.subTest(service=service, operation=operation, text=text):
+                            arguments = self.arguments(service, operation) | {key: "Summary\n" + text}
+                            self.assertIn("outside the configured project", self.execute(service, operation, arguments))
+        self.assertEqual(self.requests, [])
+
+    def test_closing_keywords_for_the_configured_project_are_sent(self):
+        texts = {"github": ("Fixes #3", "Closes team/repo#4", "Fixes #3 and #4",
+                            "Mentions other/repo#3 for context"),
+                 "gitlab": ("Closes #3", "Fixes group/repo#4", "Related to other/project#3")}
+        with patch.object(h, "ask_operator", return_value=True):
+            for service, bodies in texts.items():
+                for body in bodies:
+                    with self.subTest(service=service, body=body):
+                        result = self.execute(service, "create_request", self.arguments(service, "create_request") | {"body": body})
+                        self.assertFalse(result.startswith("ERROR"), result)
 
 
 if __name__ == "__main__":
