@@ -47,17 +47,21 @@ class ProcessRunnerTests(unittest.TestCase):
         self.addCleanup(api.CloseHandle, handle)
         return handle
 
-    def assert_exited(self, child):
-        """The process watch() was given has exited already: no grace period."""
+    def exited(self, child):
+        """Whether the process watch() was given has exited by now."""
         if os.name == "nt":
-            self.assertEqual(kernel32().WaitForSingleObject(child, 0), 0,
-                             "the child was still running when run() returned")
-            return
+            return kernel32().WaitForSingleObject(child, 0) == 0
         try:
             state = Path(f"/proc/{child}/stat").read_text().split(")", 1)[1].split()[0]
         except (FileNotFoundError, ProcessLookupError):
-            return
-        self.assertEqual(state, "Z", f"child {child} was still running when run() returned")
+            return True
+        return state == "Z"
+
+    def assert_exited(self, child):
+        """The process watch() was given has exited already: no grace period."""
+        # On Windows watch() gives a handle, which would mean nothing in the message.
+        which = "the child" if os.name == "nt" else f"child {child}"
+        self.assertTrue(self.exited(child), f"{which} was still running when run() returned")
 
     def assert_child_stopped(self, pid):
         if os.name == "nt":
@@ -89,30 +93,90 @@ class ProcessRunnerTests(unittest.TestCase):
         self.assertIn("err", done.stdout)
 
     def test_timeout_stops_a_process_that_runs_too_long(self):
-        # run()'s own timeout fires on time whether or not the interpreter has started by then.
+        # run()'s own timeout fires on time whether or not the interpreter has started by then:
+        # not early, and not long after. start is taken before run() sets its deadline, so load
+        # can only make the run longer, never shorter than the timeout.
         start = time.monotonic()
         with self.assertRaises(subprocess.TimeoutExpired):
-            self.run_code("import time; time.sleep(60)", timeout=1)
-        self.assertLess(time.monotonic() - start, 5)
+            self.run_code("import time; time.sleep(60)", timeout=2)
+        elapsed = time.monotonic() - start
+        ended = f"run() ended {elapsed:.3f} s after the call"
+        self.assertGreaterEqual(elapsed, 2, f"{ended}, before its 2 s timeout")
+        self.assertLess(elapsed, 6, f"{ended}, over 4 s past its 2 s timeout")
 
     def test_timeout_kills_descendants_holding_output_after_parent_exit(self):
-        # The child starts a grandchild that inherits its output, writes the grandchild's pid and
-        # exits. The grandchild keeps the output open, so only a timeout can end run(). remaining()
-        # sets that timeout to 1 second from when the pid file appears. That leaves the child time
-        # to exit, and a slow interpreter start cannot use it up before the grandchild exists.
-        code = ("import os, subprocess, sys; from pathlib import Path\n"
+        # The child starts a grandchild that inherits its output, writes their pids and waits for
+        # 'go'. remaining() watches the child before letting it go, and sets the timeout to 1 second
+        # from when it sees the child has exited. The grandchild keeps the output open, so only that
+        # timeout can end run(), and the child has exited by then however slowly it starts or exits.
+        code = ("import os, subprocess, sys, time; from pathlib import Path\n"
                 "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
-                "Path('pid.part').write_text(str(p.pid)); os.replace('pid.part', 'pid')")
-        started = []
+                "Path('pid.part').write_text(f'{p.pid} {os.getpid()} {os.getppid()}')\n"
+                "os.replace('pid.part', 'pid')\n"
+                "while not Path('go').exists(): time.sleep(0.01)")
+        watched, exit_seen, denied = [], [], []
         def remaining(cap):
-            if not started and (self.cwd / "pid").exists():
-                started.append(time.monotonic())
-            return started[0] + 1 - time.monotonic() if started else cap
+            if not watched and (self.cwd / "pid").exists():
+                try:
+                    _, child, parent = map(int, (self.cwd / "pid").read_text().split())
+                except PermissionError as error:
+                    # On Windows the new 'pid' may be held open for a moment: try next time.
+                    denied.append(error)
+                    return cap
+                # A venv's python.exe on Windows is a launcher that runs the interpreter as its
+                # child, so run() started the parent. Without a launcher the parent is this test.
+                watched.extend(self.watch(pid) for pid in {child, parent} - {os.getpid()})
+                (self.cwd / "go").touch()
+            if watched and not exit_seen and all(map(self.exited, watched)):
+                exit_seen.append(time.monotonic())
+            return exit_seen[0] + 1 - time.monotonic() if exit_seen else cap
         with self.assertRaises(subprocess.TimeoutExpired):
             self.run_code(code, remaining=remaining)
-        self.assertTrue(started, "run() timed out before the child wrote the grandchild's pid")
-        self.assertLess(time.monotonic() - started[0], 5)
-        self.assert_child_stopped(int((self.cwd / "pid").read_text()))
+        self.assertTrue(watched, "remaining() had not read 'pid' when run() timed out"
+                        + (f"; {len(denied)} reads raised {denied[-1]}" if denied else ""))
+        self.assertTrue(exit_seen, "remaining() had not seen the child exit when run() timed out")
+        # remaining() returns <= 0 only a second after the exit it saw, so a run that ended
+        # sooner was ended by something else. On a correct runner that can only be run_code()'s
+        # 30-second timeout, if remaining() saw the exit more than 29 s after run() started.
+        elapsed = time.monotonic() - exit_seen[0]
+        ended = f"run() ended {elapsed:.3f} s after remaining() saw the child exit"
+        self.assertGreaterEqual(elapsed, 1, f"{ended}, before the 1 s timeout remaining() set")
+        self.assertLess(elapsed, 5, f"{ended}, over 4 s past the 1 s timeout remaining() set")
+        self.assert_child_stopped(int((self.cwd / "pid").read_text().split()[0]))
+
+    def test_timeout_fires_after_a_shell_exits_leaving_a_background_process_holding_output(self):
+        # As with 'server &' or 'start /b ...' in run_shell: the shell starts a sleeper in the
+        # background, which inherits its output, then echoes and exits. The sleeper keeps the
+        # output open, so only run()'s own timeout can end run(), and it has to fire after the
+        # shell, the process run() started, has exited. A shell echoes within milliseconds. If a
+        # slow start kept it from echoing before the timeout, that run shows nothing about a parent
+        # that has exited, so it is repeated with a longer timeout.
+        sleeper = (f'"{sys.executable}" -I -c "import os, time; from pathlib import Path; '
+                   "Path('pid.part').write_text(str(os.getpid())); os.replace('pid.part', 'pid'); "
+                   'time.sleep(60)"')
+        command = (f'start /b "" {sleeper} & echo parent-done' if os.name == "nt"
+                   else f"{sleeper} & echo parent-done")
+        for timeout in (2, 10):
+            # The check after the loop is for the last attempt's sleeper, not an earlier one's.
+            (self.cwd / "pid").unlink(missing_ok=True)
+            # start is taken before run() sets its deadline, so a run shorter than the timeout
+            # was ended by something else, such as the shell's exit.
+            start = time.monotonic()
+            with self.assertRaises(subprocess.TimeoutExpired) as caught:
+                runner.run(command, shell=True, cwd=self.cwd, env=dict(os.environ),
+                           timeout=timeout)
+            elapsed = time.monotonic() - start
+            ended = f"run() ended {elapsed:.3f} s after the call"
+            self.assertGreaterEqual(elapsed, timeout, f"{ended}, before its {timeout} s timeout")
+            self.assertLess(elapsed, timeout + 4, f"{ended}, over 4 s past its {timeout} s timeout")
+            if b"parent-done" in caught.exception.output:
+                break
+        else:
+            self.fail("'parent-done' was not in TimeoutExpired's output, even with timeout=10")
+        # Under load the sleeper's interpreter may start after the timeout. If it was up in time,
+        # it wrote its pid, and it must be gone now.
+        if (self.cwd / "pid").exists():
+            self.assert_child_stopped(int((self.cwd / "pid").read_text()))
 
     def test_normal_exit_also_cleans_background_descendants(self):
         code = "import subprocess,sys; from pathlib import Path; p=subprocess.Popen([sys.executable,'-c','import time; time.sleep(60)'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL); Path('pid').write_text(str(p.pid))"

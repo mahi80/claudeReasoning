@@ -140,6 +140,18 @@ class Clock:
         return time.monotonic() + self.skipped
 
 
+class StoppedClock(Clock):
+    """A Clock that stands still but for the seconds a stream skipped, for a test that puts a
+    deadline a moment away: however slow the machine, that moment does not pass."""
+
+    def __init__(self):
+        super().__init__()
+        self.start = time.monotonic()
+
+    def monotonic(self):
+        return self.start + self.skipped
+
+
 def sdk_timeout():
     return APITimeoutError(httpx.Request("POST", "http://127.0.0.1:9/v1"))
 
@@ -147,6 +159,11 @@ def sdk_timeout():
 def httpx_timeout():
     """The read timeout openai 2.x lets out of a stream that has started, unwrapped."""
     return httpx.ReadTimeout("timed out", request=httpx.Request("POST", "http://127.0.0.1:9/v1"))
+
+
+def dropped_connection():
+    """What httpx raises when the server resets the connection mid-stream: no timeout."""
+    return httpx.ReadError("connection reset", request=httpx.Request("POST", "http://127.0.0.1:9/v1"))
 
 
 def chunk(content, finish=None):
@@ -296,6 +313,44 @@ class EvalOutcomeTests(unittest.TestCase):
             self.call_with(TimesOutAfter(httpx_timeout(), 0.7, clock=clock), call_timeout=600.0, run_seconds=1.0)
         self.assertEqual(self.budget.stopped, "time budget")
 
+    def test_dropped_connection_at_the_call_limit_is_not_the_call_timeout(self):
+        # Only a timeout at the limit, or the call timer firing, is the call's own timeout. A
+        # connection reset at that moment stays the ReadError httpx raised, which run_case scores
+        # invalid, not timeout. The limit is long and reached on the clock alone, so the call
+        # timer cannot fire first.
+        def at_the_limit(error):
+            clock = Clock()
+            with patch.object(self.e.h, "time", clock):
+                self.call_with(TimesOutAfter(error, 600.0, clock=clock), call_timeout=600.0, run_seconds=900.0)
+        with self.assertRaises(httpx.ReadError):
+            at_the_limit(dropped_connection())
+        self.assertFalse(self.budget.stopped)
+        # A timeout at the same moment is the call's own timeout: call_model measures the call
+        # on this test's clock, so the connection above was reset at the call's limit.
+        with self.assertRaisesRegex(TimeoutError, r"exceeded its 600-second limit \(ReadTimeout\)"):
+            at_the_limit(httpx_timeout())
+        self.assertFalse(self.budget.stopped)
+
+    def test_dropped_connection_at_the_run_deadline_does_not_stop_the_run(self):
+        # Half a second before the deadline: inside the second in which a timeout is blamed on
+        # the deadline. The clock stands still, so a slow machine cannot make the deadline pass,
+        # and the run is long, so the call timer cannot fire first. The call's own limit is also
+        # 600 s, so this is also the call's last half second: a call-limit check that converted a
+        # dropped connection would fail this test too, with the call-limit TimeoutError, as long
+        # as call_model measures the call on this clock, which the call-limit test checks.
+        def at_the_deadline(error):
+            clock = StoppedClock()
+            with patch.object(self.e.h, "time", clock):
+                self.call_with(TimesOutAfter(error, 599.5, clock=clock), call_timeout=600.0, run_seconds=600.0)
+        with self.assertRaises(httpx.ReadError):
+            at_the_deadline(dropped_connection())
+        self.assertFalse(self.budget.stopped)
+        # A timeout at the same moment does stop the run: call_model compares this test's clock
+        # with the deadline, so the connection above was reset in the run's last second.
+        with self.assertRaises(self.e.h.BudgetExceeded):
+            at_the_deadline(httpx_timeout())
+        self.assertEqual(self.budget.stopped, "time budget")
+
     def test_complete_reply_survives_the_sdk_read_timeout(self):
         reply = self.call_with(TimesOutAfter(sdk_timeout(), 0, chunk("done", finish="stop")))
         self.assertEqual(reply.text, "done")
@@ -403,6 +458,88 @@ class EvalOutcomeTests(unittest.TestCase):
                     return "Stopped at the independent-review limit without a PASS verdict. FAIL\nMissing requirement"
                 self.agent.side_effect = recover
                 self.assertEqual(self.run_case()["outcome"], outcome)
+
+    def stop_after_a_review_that_could_not_fit(self, reason: str, *working: str) -> dict:
+        """Score a run whose review could not start, in which the `working` agents then made model
+        calls until the run stopped at `reason`, with the records the runtime writes."""
+        def stop(*args, **kwargs):
+            self.e.h.trace("context_limit", agent="reviewer")
+            self.e.h.trace("review", passed=False, verdict="FAIL\nThe task, the answer and the evidence summary do not fit")
+            for agent in working:
+                self.e.h.trace("model", agent=agent, step=1, output_tokens=1, reasoning_chars=0)
+            if reason.endswith("budget"):          # the runtime records budget stops in the trace
+                self.e.h.trace("budget_limit", reason=reason, agent="main")
+            else:
+                self.e.h.trace("step_limit", agent="main")
+            return f"Stopped at the {reason} before finishing."
+        self.agent.side_effect = stop
+        return self.run_case(effort="xhigh")
+
+    def test_time_budget_stop_after_a_review_that_cannot_fit_is_still_a_timeout(self):
+        # The time budget is checked first: a run that ran out of time is a timeout, whatever its review.
+        self.assertEqual(self.stop_after_a_review_that_could_not_fit("time budget")["outcome"], "timeout")
+        self.checker.assert_not_called()
+
+    def test_step_or_token_stop_after_a_review_that_cannot_fit_is_invalid(self):
+        # Not only at the review limit: the last review never started, whichever of these ended the run.
+        for reason in ("80-step limit", "token budget"):
+            with self.subTest(reason=reason):
+                row = self.stop_after_a_review_that_could_not_fit(reason)
+                self.assertEqual(row["outcome"], "invalid")
+                self.assertEqual(row["why"], "RUN FAILED: the review did not fit the reviewer's context window")
+        self.checker.assert_not_called()
+
+    def test_only_a_reviewer_model_call_supersedes_a_review_that_could_not_fit(self):
+        # The main agent and a worker take up the rejection until a limit stops the run: their
+        # model calls do not show that a review started.
+        for reason in ("80-step limit", "token budget"):
+            with self.subTest(reason=reason):
+                row = self.stop_after_a_review_that_could_not_fit(reason, "main", "worker")
+                self.assertEqual(row["outcome"], "invalid")
+                self.assertEqual(row["why"], "RUN FAILED: the review did not fit the reviewer's context window")
+        self.checker.assert_not_called()
+
+    def run_with_real_review(self, answer: str, verdict: str) -> tuple[dict, list[str]]:
+        """Score the case at xhigh through the real loop and the real review(). The main agent
+        answers `answer`, confirms it at the self-check and repeats it after each rejection;
+        every reviewer that starts replies `verdict`. Returns the row and whom each call served."""
+        calls = []
+
+        def model(messages, tools, max_tokens, extras=None):
+            if messages[0]["role"] == "user":                   # compacting the main agent's history
+                calls.append("compact")
+                return self.e.h.Reply("summary of earlier work", [])
+            if messages[0]["content"].startswith("You are an independent reviewer"):
+                calls.append("reviewer")
+                return self.e.h.Reply(verdict, [])
+            calls.append("main")
+            confirm = messages[-1]["content"] == self.e.h.VERIFY_PROMPT       # the self-check
+            return self.e.h.Reply("CONFIRMED" if confirm else answer, [])
+
+        with patch.object(self.e.h, "run_agent", self.real_run_agent), \
+                patch.object(self.e.h, "call_model", side_effect=model):
+            row = self.run_case(effort="xhigh")
+        return row, calls
+
+    def test_orchestrator_review_that_cannot_fit_is_invalid_not_a_failure(self):
+        # An answer as long as the whole context window leaves no room for any reviewer to start.
+        row, calls = self.run_with_real_review("A" * self.e.h.CONTEXT_WINDOW, "PASS")
+        self.assertEqual(row["outcome"], "invalid")
+        self.assertEqual(row["why"], "RUN FAILED: the review did not fit the reviewer's context window")
+        self.assertNotIn("reviewer", calls)
+        self.checker.assert_not_called()
+
+    def test_orchestrator_reviewer_rejection_is_a_failure_even_in_the_words_of_the_limit(self):
+        # Orchestrator runs, too, are scored from the event review() records, not from a verdict's text.
+        limit = ("FAIL\nThe task, the answer and the evidence summary do not fit the reviewer's "
+                 "context window; shorten the task or raise LLM_CONTEXT_WINDOW.")
+        for verdict in ("FAIL\nMissing requirement", limit):
+            with self.subTest(verdict=verdict):
+                row, calls = self.run_with_real_review("short answer", verdict)
+                self.assertEqual(row["outcome"], "fail")
+                self.assertTrue(row["why"].startswith("Stopped at the independent-review limit"), row["why"])
+                self.assertEqual(calls.count("reviewer"), 2)      # both reviews started
+        self.checker.assert_not_called()
 
     def test_grader_timeout_is_timeout(self):
         self.checker.side_effect = subprocess.TimeoutExpired("fixture grader", 120)

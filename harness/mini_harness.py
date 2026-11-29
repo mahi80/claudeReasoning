@@ -1453,8 +1453,11 @@ def evidence_brief(evidence: tuple[dict, ...], limit: int | None = None) -> str:
     # Both ends, taken in turn from the newest: how the work began, and how it ended, such as
     # the coding gate's checks, which come last. In a tight room the brief's length is what the
     # pages lose, so this note is as long as the note and "more_from" offset of a brief that
-    # kept only the oldest records (for 10 to 99 records; a few bytes apart otherwise), and as
-    # many entries fit.
+    # kept only the oldest records (for 10 to 99 records; a few bytes apart otherwise). The
+    # entries need not match: with records of one size a room may hold one entry more than
+    # that brief did below 10 records, where this note is 2 bytes shorter, and one fewer from
+    # 11 records on, where entries from the newest end carry longer indices; with records of
+    # mixed sizes, several more or fewer.
     envelope = {"total_records": len(evidence), "indexed": True, "note": left_out(len(evidence), len(evidence)),
                 "items": []}
     used, head, tail, first, last = len(json_text(envelope).encode("utf-8")), 0, len(evidence) - 1, [], []
