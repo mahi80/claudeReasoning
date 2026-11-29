@@ -776,15 +776,21 @@ def fit_exchange(turns: list[dict], fits: Callable[[list[dict]], bool]) -> list[
         # it can and notes if not, and name every read dropped with the rest, to be repeated.
         if len(answers) == len(calls):
             evidence = [k for k, i in enumerate(answers) if names.get(i) in EVIDENCE_TOOLS]
+            pieces: dict[tuple[int, int], str] = {}
+
+            def piece(k: int, bound: int) -> str:
+                if (k, bound) not in pieces:
+                    pieces[k, bound] = shorten_result(rest[answers[k]]["content"], names[answers[k]], bound)
+                return pieces[k, bound]
 
             def kept_turn(kept: list[int], bound: int) -> list[dict]:
-                note = dropped_note(calls, [k for k in range(len(calls)) if k not in kept])
+                keep = set(kept)
+                note = dropped_note(calls, [k for k in range(len(calls)) if k not in keep])
                 return [dict(speaker, tool_calls=[speaker["tool_calls"][k] for k in kept])] + [
-                    dict(rest[answers[k]], content=with_note(
-                        shorten_result(rest[answers[k]]["content"], names[answers[k]], bound), note if n == 0 else ""))
+                    dict(rest[answers[k]], content=with_note(piece(k, bound), note if n == 0 else ""))
                     for n, k in enumerate(kept)]
 
-            for count in range(len(evidence), 0, -1):          # pages first
+            def with_pages(count: int) -> list[dict] | None:
                 kept = evidence[:count]
                 low, high = 0, max(len(rest[answers[k]]["content"].encode("utf-8")) for k in kept) + 1
                 while high - low > 1:
@@ -795,13 +801,27 @@ def fit_exchange(turns: list[dict], fits: Callable[[list[dict]], bool]) -> list[
                         high = middle
                 turn = kept_turn(kept, low)
                 if fits(turn) and not any(str(m["content"]).startswith(NO_ROOM) for m in turn[1:]):
-                    trace("context_fitted", part="evidence only", kept=count, dropped=len(answers) - count)
                     return turn
-            for count in range(len(evidence), 0, -1):          # then notes
+                return None
+
+            def with_notes(count: int) -> list[dict] | None:
                 turn = kept_turn(evidence[:count], 0)
-                if fits(turn):
-                    trace("context_fitted", part="evidence notes", kept=count, dropped=len(answers) - count)
-                    return turn
+                return turn if fits(turn) else None
+
+            # Pages first, then notes. Dropping a call frees its call and result, more than naming
+            # it costs, so a shorter run fits whenever a longer one does: bisect for the longest.
+            for attempt, part in ((with_pages, "evidence only"), (with_notes, "evidence notes")):
+                best, low, high = None, 0, len(evidence) + 1
+                while high - low > 1:
+                    middle = (low + high) // 2
+                    turn = attempt(middle)
+                    if turn is None:
+                        high = middle
+                    else:
+                        best, low = turn, middle
+                if best is not None:
+                    trace("context_fitted", part=part, kept=low, dropped=len(answers) - low)
+                    return best
     return None
 
 

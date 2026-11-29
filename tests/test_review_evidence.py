@@ -3,6 +3,7 @@ from __future__ import annotations
 import importlib
 import json
 import os
+import re
 import sys
 import tempfile
 import threading
@@ -808,26 +809,68 @@ class ReviewEvidenceTests(unittest.TestCase):
         self.assertEqual(verdict, "FAIL")
         self.assertLess(len(requests), 12)
 
-    def test_every_read_a_crowded_turn_drops_is_named(self):
+    def crowded_turn(self, reads, room, listings=()):
+        """One reviewer turn of `reads` parallel page reads, and index calls at `listings`, fitted
+        to `room` characters: the calls kept, and the note naming the rest."""
         self.budget.observations = [{"agent": "worker", "tool": "read_file", "arguments": json.dumps({"path": f"f{n}.txt"}),
-                                     "result": "".join(f"record {n} line {m}\n" for m in range(60))} for n in range(30)]
+                                     "result": "".join(f"record {n} line {m}\n" for m in range(60))} for n in range(reads)]
         self.enable_evidence()
         calls = [{"id": f"r{n}", "type": "function",
-                  "function": {"name": "read_evidence", "arguments": json.dumps({"index": n, "offset": 0})}} for n in range(30)]
+                  "function": {"name": "read_evidence", "arguments": json.dumps({"index": n, "offset": 0})}} for n in range(reads)]
+        calls += [{"id": f"l{n}", "type": "function",
+                   "function": {"name": "list_evidence", "arguments": json.dumps({"offset": n})}} for n in listings]
         turns = [{"role": "assistant", "content": None, "tool_calls": calls}]
-        turns += [{"role": "tool", "tool_call_id": f"r{n}", "content": self.h.read_evidence(n, 0)} for n in range(30)]
+        turns += [{"role": "tool", "tool_call_id": f"r{n}", "content": self.h.read_evidence(n, 0)} for n in range(reads)]
+        turns += [{"role": "tool", "tool_call_id": f"l{n}", "content": self.h.list_evidence(n)} for n in listings]
         token = self.h.EVIDENCE_PAGE.set((600, 512))
         try:
-            with patch.object(self.h, "CONTEXT_WINDOW", 4096 + 2048 + 2600), patch.object(
+            with patch.object(self.h, "CONTEXT_WINDOW", 4096 + 2048 + room), patch.object(
                     self.h, "call_model", side_effect=AssertionError("unseen pages must not be folded")):
                 messages, kept, summary = self.h.prepare_context("system", "task", "", turns, "", [], 2048, 100000)
         finally:
             self.h.EVIDENCE_PAGE.reset(token)
-        shown = {json.loads(c["function"]["arguments"])["index"] for c in messages[2]["tool_calls"]}
         first = messages[3]["content"]
-        note = json.loads(first)["dropped"] if first.startswith("{") else first
+        return messages[2]["tool_calls"], json.loads(first)["dropped"] if first.startswith("{") else first
+
+    def test_every_read_a_crowded_turn_drops_is_named(self):
+        kept, note = self.crowded_turn(30, 2600)
+        shown = {json.loads(c["function"]["arguments"])["index"] for c in kept}
         self.assertTrue(0 < len(shown) < 30)
-        self.assertTrue(all(f"{n}:0" in note for n in range(30) if n not in shown), note)
+        named = re.search(r"index:offset ([^;]*)", note).group(1).split(", ")
+        self.assertCountEqual(named, [f"{n}:0" for n in range(30) if n not in shown])
+
+    def test_a_crowded_turn_counts_every_call_it_drops_and_names_index_calls(self):
+        kept, note = self.crowded_turn(30, 2600, listings=(0,))
+        self.assertTrue(0 < len(kept) < 30)
+        self.assertNotIn("list_evidence", json.dumps(kept))
+        self.assertEqual(re.search(r"(\d+) calls in this turn were dropped", note).group(1), str(31 - len(kept)))
+        self.assertIn("; list_evidence at offset 0", note)
+
+    def test_a_crowded_turn_is_fitted_in_few_tries(self):
+        # The longest run of reads that fits is bisected, not searched one length at a time.
+        self.budget.observations = [{"agent": "worker", "tool": "read_file", "arguments": json.dumps({"path": f"f{n}.txt"}),
+                                     "result": "".join(f"record {n} line {m}\n" for m in range(60))} for n in range(120)]
+        self.enable_evidence()
+        calls = [{"id": f"r{n}", "type": "function",
+                  "function": {"name": "read_evidence", "arguments": json.dumps({"index": n, "offset": 0})}} for n in range(120)]
+        turns = [{"role": "assistant", "content": None, "tool_calls": calls}]
+        turns += [{"role": "tool", "tool_call_id": f"r{n}", "content": self.h.read_evidence(n, 0)} for n in range(120)]
+        tries = []
+
+        def fits(candidate):
+            tries.append(len(candidate))
+            return self.h.prompt_size(candidate, []) <= 12000
+        token = self.h.EVIDENCE_PAGE.set((600, 512))
+        try:
+            fitted = self.h.fit_exchange(turns, fits)
+        finally:
+            self.h.EVIDENCE_PAGE.reset(token)
+        self.assertTrue(fitted and 1 < len(fitted[0]["tool_calls"]) < 120)
+        for call, result in zip(fitted[0]["tool_calls"], fitted[1:], strict=True):
+            index, page = json.loads(call["function"]["arguments"])["index"], json.loads(result["content"])
+            self.assertEqual((result["tool_call_id"], page["index"]), (call["id"], index))
+            self.assertTrue(page["content"] and self.h.json_text(self.budget.observations[index]).startswith(page["content"]))
+        self.assertLess(len(tries), 300)
 
     def test_a_crowded_evidence_turn_shows_pages_before_notes(self):
         self.budget.observations = [{"agent": "worker", "tool": "read_file", "arguments": json.dumps({"path": f"f{n}.txt"}),
@@ -869,6 +912,7 @@ class ReviewEvidenceTests(unittest.TestCase):
             with patch.object(self.h, "MAX_TOOL_CHARS", 40):
                 self.assertFalse(self.h.read_evidence(0, 0).startswith(self.h.NO_ROOM))
                 self.assertFalse(self.h.list_evidence(0).startswith(self.h.NO_ROOM))
+                self.assertIn("read_evidence(0, 0)", self.h.list_evidence(0))
         finally:
             self.h.EVIDENCE_PAGE.reset(token)
 
