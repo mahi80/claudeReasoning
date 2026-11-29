@@ -163,7 +163,7 @@ check("safe grep still reads the workspace",
 
 from unittest.mock import patch  # noqa: E402
 
-with patch.object(h.subprocess, "run") as invoked:
+with patch.object(h.process_runner, "run") as invoked:
     invoked.return_value.returncode = 0
     invoked.return_value.stdout = "hello"
     invoked.return_value.stderr = ""

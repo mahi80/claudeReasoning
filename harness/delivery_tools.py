@@ -35,6 +35,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -43,7 +44,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlparse
 
-from mini_harness import REGISTRY, WORKSPACE, Tool, inside_workspace, obj, time_left, trace
+import process_runner
+from mini_harness import REGISTRY, WORKSPACE, Tool, inside_workspace, obj, sandbox_prefix, time_left, trace
 
 STAGES = ("plan", "platform", "build", "pipeline", "quality")
 CHECK_NAME = re.compile(r"[a-z][a-z0-9_-]{0,31}")
@@ -133,6 +135,11 @@ def _check(name: str, spec) -> Check:
     if (not isinstance(env, list) or len(set(env)) != len(env)
             or any(not isinstance(n, str) or not ENV_NAME.fullmatch(n) for n in env)):
         raise ValueError(f"check '{name}' env must list distinct environment variable names")
+    executable = Path(shutil.which(argv[0]) or argv[0])
+    if not executable.is_absolute():
+        executable = WORKSPACE / executable
+    if executable.resolve().is_relative_to(WORKSPACE):
+        raise ValueError("Check executable must be outside the workspace")
     return Check(name, tuple(argv), float(timeout), tuple(env))
 
 
@@ -253,6 +260,7 @@ def base_env(config: Config) -> dict[str, str]:
 def check_env(config: Config, check: Check) -> dict[str, str]:
     env = base_env(config)
     env.update({name: os.environ[name] for name in check.env if name in os.environ})
+    env["PYTHONSAFEPATH"] = "1"
     return env
 
 
@@ -269,12 +277,14 @@ def run_check(config: Config, check: Check, timeout: float | None = None) -> tup
         return None, (f"cannot run {check.name}: {', '.join(missing)} is not set in the harness "
                       "environment; the operator must export it"), 0.0
     try:
-        done = subprocess.run(list(check.argv), cwd=WORKSPACE, env=check_env(config, check),
-                              capture_output=True, text=True, errors="replace", timeout=limit)
+        done = process_runner.run(sandbox_prefix() + list(check.argv), cwd=WORKSPACE, env=check_env(config, check),
+                                  timeout=limit, remaining=time_left)
         code, output = done.returncode, done.stdout + done.stderr
     except subprocess.TimeoutExpired as err:
         code = None
         output = f"{_text(err.stdout)}{_text(err.stderr)}\n(stopped: no result after {limit:.0f} seconds)"
+    except process_runner.OutputLimitExceeded as err:
+        code, output = None, str(err)
     except OSError as err:
         code, output = None, f"cannot start {check.argv[0]}: {err}"
     seconds = time.monotonic() - started
@@ -596,7 +606,7 @@ def _push(config: Config, branch: str, title: str, body: str, token: str) -> str
 
 
 # ---------------------------------------------------------------- registration
-def register(path: str, adr_lint: Path | None = None) -> list[str]:
+def register(path: str, adr_lint: Path | None = None, checks_only: bool = False) -> list[str]:
     """Load the operator's config and add the delivery tools to the registry. Returns names.
 
     With adr_lint, a check named "adr" that lints the decision records is added unless
@@ -618,7 +628,7 @@ def register(path: str, adr_lint: Path | None = None) -> list[str]:
         "instead of run_shell; it needs no approval and may be repeated after each fix.",
         obj(name="Check name exactly as configured",
             reason="Why you run it now, in a few words"), run_checks, repeatable=True)]
-    if config.git:
+    if config.git and not checks_only:
         tools += [Tool(
             "git_commit", "Commit every change in the workspace to the named feature branch, "
             "creating the branch from the current head when it does not exist. Protected "

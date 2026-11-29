@@ -23,7 +23,8 @@ from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
 from typing import Callable
 
-from openai import OpenAI
+from openai import APITimeoutError, OpenAI
+import process_runner
 
 # ---------------------------------------------------------------- configuration
 BASE_URL = os.environ.get("LLM_BASE_URL", "http://localhost:8000/v1")
@@ -46,22 +47,32 @@ MAX_TOOL_CHARS = 6000   # tool output handed back to the model
 KEEP_RECENT = 8         # messages kept word for word when compacting
 SUMMARY_FLOOR = 1500    # request bytes of earlier work's summary kept when the newest exchange is shortened
 MCP_CONFIG = os.environ.get("AGENT_MCP_CONFIG", "")
+SANDBOX = os.environ.get("AGENT_SANDBOX_COMMAND", "")   # JSON argv prefix, e.g. another OS user or a container
 RUN_MAX_SECONDS = float(os.environ.get("AGENT_MAX_SECONDS", "900"))
+CALL_TIMEOUT = float(os.environ.get("LLM_CALL_TIMEOUT", "600"))   # seconds for one model call
 RUN_MAX_TOKENS = int(os.environ.get("AGENT_MAX_TOTAL_TOKENS", "100000"))
 RUN_MAX_COST = float(os.environ.get("AGENT_MAX_COST_USD", "0"))
 INPUT_PRICE = float(os.environ.get("LLM_INPUT_USD_PER_MILLION", "0"))
 OUTPUT_PRICE = float(os.environ.get("LLM_OUTPUT_USD_PER_MILLION", "0"))
 
-client = OpenAI(base_url=BASE_URL, api_key=API_KEY, timeout=600)
+
+def check_call_timeout(seconds: float) -> None:
+    if not (math.isfinite(seconds) and 0 < seconds <= 86400):    # longer overflows socket waits
+        raise ValueError("LLM_CALL_TIMEOUT must be a positive number of seconds, at most 86400")
+
+
+client = OpenAI(base_url=BASE_URL, api_key=API_KEY, timeout=CALL_TIMEOUT)
 RUN_ID = contextvars.ContextVar("run_id", default="-")   # set by the caller per request
 LISTENERS: list[Callable[[dict], None]] = []             # e.g. a UI showing live progress
+TRACE_LOCK = threading.Lock()
 
 
 def trace(event: str, **data) -> None:
     """Append one JSON line per event. This file is the audit trail."""
     record = {"ts": round(time.time(), 3), "run": RUN_ID.get(), "event": event, **data}
-    with TRACE_FILE.open("a") as f:
-        f.write(json.dumps(record) + "\n")
+    with TRACE_LOCK:
+        with TRACE_FILE.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(record) + "\n")
     for listener in LISTENERS:
         listener(record)
 
@@ -101,6 +112,7 @@ GUIDANCE = {   # the behavioural half of a level: one line added to every system
 }
 BUDGET = contextvars.ContextVar("budget", default=None)
 TOOL_SCOPE = contextvars.ContextVar("tool_scope", default=())
+AGENT = contextvars.ContextVar("agent", default="main")   # who is asking, for approval prompts
 REVIEW_EVIDENCE = contextvars.ContextVar("review_evidence", default=None)
 EVIDENCE_PAGE = contextvars.ContextVar("evidence_page", default=None)   # (three reads' pages, a third)
 EVIDENCE_TURN = contextvars.ContextVar("evidence_turn", default=(1, 0, ()))  # (reads, words, other results' sizes)
@@ -120,6 +132,7 @@ class RunBudget:
             raise ValueError("Execution limits and token prices must be finite and non-negative")
         if RUN_MAX_COST and not (INPUT_PRICE > 0 and OUTPUT_PRICE > 0):
             raise ValueError("A model cost limit requires positive input and output token prices")
+        check_call_timeout(CALL_TIMEOUT)
         self.effort = effort
         self.deadline = time.monotonic() + RUN_MAX_SECONDS if RUN_MAX_SECONDS else None
         self.max_tokens, self.max_cost = RUN_MAX_TOKENS, RUN_MAX_COST
@@ -127,6 +140,7 @@ class RunBudget:
         self.tokens = self.reserved_tokens = self.workers = 0
         self.observations: list[dict] = []
         self.journal = None
+        self.published: list[str] = []
         self.cost = self.reserved_cost = 0.0
         self.stopped = ""
         self.lock = threading.RLock()
@@ -181,6 +195,23 @@ def time_left(cap: float) -> float:
     return min(cap, budget.remaining()) if budget is not None else cap
 
 
+def record_publication(tool: str, result: str) -> None:
+    """A write a provider accepted; kept for the answer even if the run stops before the step is saved."""
+    trace("published", tool=tool, result=clip(result, 500))
+    budget = BUDGET.get()
+    if budget is not None:
+        with budget.lock:
+            budget.published.append(f"{tool}: {clip(result, 300)}")
+
+
+def published_note() -> str:
+    budget = BUDGET.get()
+    if budget is None or not budget.published:
+        return ""
+    return "\nAlready sent to providers before stopping; do not repeat:\n" + "\n".join(
+        "- " + line for line in budget.published)
+
+
 def budgets(effort: Effort) -> tuple[int, int]:
     """(max_tokens, prompt budget): a longer reply leaves less room for history."""
     max_tokens = min(effort.max_tokens, CONTEXT_WINDOW // 2)
@@ -224,6 +255,7 @@ class Tool:
     strict: bool = True          # ask the server to constrain arguments to the schema
     max_chars: int = MAX_TOOL_CHARS
     repeatable: bool = False     # the same call may run more than twice (a test command)
+    operator_only: bool = False
 
     def schema(self) -> dict:
         return {"type": "function", "function": {
@@ -369,6 +401,22 @@ def is_read_only(command: str) -> bool:
     return read_only_args(command) is not None
 
 
+def sandbox_prefix() -> list[str]:
+    """The operator's command prefix for anything that may run model-written code; [] when unset."""
+    if not SANDBOX:
+        return []
+    prefix = json.loads(SANDBOX)
+    if not isinstance(prefix, list) or not prefix or not all(isinstance(word, str) and word for word in prefix):
+        raise ValueError("AGENT_SANDBOX_COMMAND must be a JSON list of command-line words")
+    return prefix
+
+
+def shell_argv(command: str) -> list[str]:
+    if os.name == "nt":
+        return [os.environ.get("COMSPEC", "cmd.exe"), "/d", "/s", "/c", command]
+    return ["/bin/sh", "-c", command]
+
+
 @tool("run_shell", "Run one shell command in the workspace and return its exit code and "
       "output. Use it for tests, builds and searches. Read-only commands with safe flags "
       "and literal workspace paths run without a shell; anything else needs approval.",
@@ -378,9 +426,13 @@ def run_shell(command: str) -> str:
     args = read_only_args(command)
     if args is None and not (AUTO_APPROVE or ask_operator("run_shell", {"command": command})):
         return denial(REGISTRY["run_shell"])
-    done = subprocess.run(args if args is not None else command, shell=args is None,
-                          cwd=WORKSPACE, env=env, capture_output=True, text=True,
-                          timeout=time_left(120))
+    prefix = sandbox_prefix()
+    if prefix:
+        target, shell = prefix + (args if args is not None else shell_argv(command)), False
+    else:
+        target, shell = (args if args is not None else command), args is None
+    done = process_runner.run(target, shell=shell, cwd=WORKSPACE, env=env,
+                              timeout=time_left(120), remaining=time_left)
     time_left(120)
     return f"exit={done.returncode}\n{done.stdout}{done.stderr}"
 
@@ -406,6 +458,8 @@ UNATTENDED = (
 
 
 def approved(t: Tool, args: dict) -> bool:
+    if t.operator_only:
+        return ask_operator(t.name, args)
     if not t.needs_approval or AUTO_APPROVE:
         return True
     if t.name == "run_shell" and is_read_only(str(args.get("command", ""))):
@@ -483,20 +537,27 @@ def call_model(messages: list[dict], tools: list[Tool], max_tokens: int = 4096,
     if tools:
         kwargs.update(tools=[t.schema() for t in tools], tool_choice="auto")
     reply, text, thought, calls = Reply("", []), [], [], {}
+    expired = threading.Event()                        # set when this call's own limit ends it
+    finished = False                                   # the server marked the reply complete
     budget = BUDGET.get()
     reservation = budget.reserve(prompt_size(messages, tools) + 4096, max_tokens) if budget else None
     if reservation:
         kwargs["max_tokens"] = reservation[1]
+    request_timeout, started = CALL_TIMEOUT, time.monotonic()
     try:
-        sending = client.with_options(timeout=time_left(600), max_retries=0) if budget else client
+        request_timeout = time_left(CALL_TIMEOUT)      # shorter when the run's deadline is nearer
+        sending = client.with_options(timeout=request_timeout, max_retries=0) if budget else client
         with sending.chat.completions.create(**kwargs) as stream:
-            timer = threading.Timer(time_left(600), stream.close) if budget else None
+            def expire() -> None:
+                expired.set()
+                stream.close()
+            timer = threading.Timer(time_left(CALL_TIMEOUT), expire) if budget else None
             if timer:
                 timer.daemon = True
                 timer.start()
             try:
                 for chunk in stream:
-                    time_left(600)
+                    time_left(CALL_TIMEOUT)
                     if chunk.usage:
                         reply.usage_complete = (chunk.usage.prompt_tokens is not None
                                                 and chunk.usage.completion_tokens is not None)
@@ -504,6 +565,7 @@ def call_model(messages: list[dict], tools: list[Tool], max_tokens: int = 4096,
                         reply.output_tokens = chunk.usage.completion_tokens or 0
                     if not chunk.choices:
                         continue
+                    finished = finished or bool(chunk.choices[0].finish_reason)
                     delta = chunk.choices[0].delta
                     if delta.content:
                         text.append(delta.content)
@@ -515,17 +577,45 @@ def call_model(messages: list[dict], tools: list[Tool], max_tokens: int = 4096,
                         if tc.function:
                             slot["name"] += tc.function.name or ""
                             slot["arguments"] += tc.function.arguments or ""
+            except Exception as stream_error:
+                # The reply was complete, with only the usage chunk to come, when the timer
+                # closed the stream or the SDK's read timeout fired: keep the reply.
+                late = expired.is_set() or isinstance(stream_error, APITimeoutError)
+                if isinstance(stream_error, BudgetExceeded) or not (finished and late):
+                    raise
             finally:
                 if timer:
                     timer.cancel()
-    except Exception:
+            if expired.is_set() and not finished:
+                # On Linux the closed stream can end without an error; a reply cut off
+                # part-way must not pass for a complete one.
+                raise TimeoutError(f"model call exceeded its {CALL_TIMEOUT:.0f}-second limit")
+    except Exception as err:
         if budget:
             budget.settle(reservation, None)
-        time_left(600)
+        time_left(CALL_TIMEOUT)               # the shared deadline, if it passed, wins
+        timed_out = expired.is_set() or isinstance(err, (TimeoutError, APITimeoutError))
+        if (budget and timed_out and budget.deadline is not None
+                and budget.deadline - time.monotonic() <= 1):
+            # The run's deadline ended this call; the timer or a socket timeout can fire a
+            # moment before it.
+            with budget.lock:
+                budget.stopped = budget.stopped or "time budget"
+            raise BudgetExceeded(budget.stopped) from err
+        if isinstance(err, TimeoutError):
+            raise
+        ran_out = time.monotonic() - started >= request_timeout - min(1.0, request_timeout / 10)
+        if expired.is_set() or (timed_out and ran_out):
+            # Headers arrive at once when streaming, so a slow or stalled call ends here: as a
+            # read error on the stream the timer closed, or as the SDK's read timeout at the
+            # same limit. An earlier timeout, such as the system giving up on a connection,
+            # stays as the SDK reported it.
+            raise TimeoutError(f"model call exceeded its {CALL_TIMEOUT:.0f}-second limit "
+                               f"({type(err).__name__})") from err
         raise
     if budget:
         budget.settle(reservation, reply)
-    time_left(600)
+    time_left(CALL_TIMEOUT)
     reply.calls = [calls[i] for i in sorted(calls)]
     for c in reply.calls:
         c["id"] = c["id"] or uuid.uuid4().hex[:9]
@@ -540,6 +630,14 @@ def clip(text: str, limit: int) -> str:
     half = limit // 2
     cut = len(text) - limit
     return f"{text[:half]}\n...[{cut} characters clipped]...\n{text[-half:]}"
+
+
+CONTROL = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069]")
+
+
+def printable(text: str) -> str:
+    """Model-derived text that cannot start an SSE line, move a terminal cursor or reorder text."""
+    return CONTROL.sub("", text.replace("\r\n", "\n").replace("\r", "\n"))
 
 
 def execute(call: dict, allowed: dict[str, Tool], seen: Counter) -> str:
@@ -566,9 +664,8 @@ def execute(call: dict, allowed: dict[str, Tool], seen: Counter) -> str:
         return denial(t)
     time_left(120)
     try:
-        result = clip(str(t.fn(**args)), t.max_chars)
-        time_left(120)
-        return result
+        # once a tool has run, its result is returned so the step records it; the next call stops
+        return clip(str(t.fn(**args)), t.max_chars)
     except BudgetExceeded:
         raise
     except TypeError as err:
@@ -1354,6 +1451,7 @@ def run_agent(task: str, system: str, tool_names: list[str], label: str = "main"
         budget = RunBudget(EFFORTS[effort])
         budget_token = BUDGET.set(budget)
     scope_token = TOOL_SCOPE.set(tuple(n for n in tool_names if n in REGISTRY))
+    agent_token = AGENT.set(label if label == "main" else f"{label} ({' '.join(task.split())[:60]})")
     try:
         budget.remaining()
         answer = _run_agent(task, system, tool_names, label, resume, effort)
@@ -1361,9 +1459,10 @@ def run_agent(task: str, system: str, tool_names: list[str], label: str = "main"
         if label != "main" and not owner:
             raise
         trace("budget_limit", reason=str(err), agent=label)
-        answer = f"Stopped at the {err} before finishing. Inspect the trace and checkpoint."
+        answer = f"Stopped at the {err} before finishing. Inspect the trace and checkpoint.{published_note()}"
     finally:
         TOOL_SCOPE.reset(scope_token)
+        AGENT.reset(agent_token)
         if owner:
             BUDGET.reset(budget_token)
         if label == "main" or owner:
@@ -1461,10 +1560,15 @@ def _run_agent(task: str, system: str, tool_names: list[str], label: str,
         if KEEP_REASONING and reply.thought:
             turn["reasoning"] = reply.thought         # thoughts stay between tool calls
         turns.append(turn)
-        run = lambda c: execute(c, allowed, seen)
+        def run(c):
+            try:
+                return execute(c, allowed, seen), None
+            except BudgetExceeded as err:
+                return (f"ERROR: the run stopped at the {err} during this call; it may not have finished. "
+                        "Inspect state before repeating it."), err
         reads = [i for i, c in enumerate(calls) if c["name"] in EVIDENCE_TOOLS]
         others = [i for i in range(len(calls)) if i not in reads]
-        results: list = [None] * len(calls)
+        outcomes: list = [None] * len(calls)
         for group in (others, reads):                 # a reviewer's reads run last, sized to what is left
             if not group:
                 continue
@@ -1477,24 +1581,31 @@ def _run_agent(task: str, system: str, tool_names: list[str], label: str,
                     {"id": calls[i]["id"], "type": "function",
                      "function": {"name": calls[i]["name"], "arguments": calls[i]["arguments"]}}
                     for i in others]}] + [{"role": "tool", "tool_call_id": calls[i]["id"],
-                                           "content": results[i] if i in thinks else ""} for i in others], [])
-                sizes = tuple(len(json.dumps(results[i])) - 2 for i in others if i not in thinks)
+                                           "content": outcomes[i][0] if i in thinks else ""} for i in others], [])
+                sizes = tuple(len(json.dumps(outcomes[i][0])) - 2 for i in others if i not in thinks)
                 token = EVIDENCE_TURN.set((len(reads), words, sizes))
             try:
-                batch = [calls[i] for i in group]
-                if len(batch) > 1 and all(c["name"] in allowed and allowed[c["name"]].parallel
-                                          for c in batch):
+                batch, done = [calls[i] for i in group], []
+                if any(outcome and outcome[1] for outcome in outcomes):
+                    done = [("ERROR: not run: the run had already stopped.", None)] * len(batch)
+                elif len(batch) > 1 and all(c["name"] in allowed and allowed[c["name"]].parallel
+                                            for c in batch):
                     with ThreadPoolExecutor(max_workers=4) as pool:   # e.g. several subagents
                         jobs = [pool.submit(contextvars.copy_context().run, run, c)
                                 for c in batch]
-                        outcomes = [job.result() for job in jobs]
+                        done = [job.result() for job in jobs]
                 else:
-                    outcomes = [run(c) for c in batch]     # order may matter: one by one
+                    for c in batch:                   # order may matter: one by one
+                        if any(err for _, err in done):
+                            done.append(("ERROR: not run: the run had already stopped.", None))
+                        else:
+                            done.append(run(c))
             finally:
                 if token is not None:
                     EVIDENCE_TURN.reset(token)
-            for i, outcome in zip(group, outcomes):
-                results[i] = outcome
+            for i, outcome in zip(group, done):
+                outcomes[i] = outcome
+        results = [result for result, _ in outcomes]
         for c, result in zip(calls, results):
             if label != "reviewer" and c["name"] != "think":
                 budget = BUDGET.get()
@@ -1506,6 +1617,9 @@ def _run_agent(task: str, system: str, tool_names: list[str], label: str,
             turns.append({"role": "tool", "tool_call_id": c["id"], "content": result})
         if main:
             save_checkpoint(task, summary, turns)
+        stop = next((err for _, err in outcomes if err), None)
+        if stop:
+            raise stop
     trace("step_limit", agent=label)
     return f"Stopped at the {limit}-step limit before finishing. {summary}".strip()
 
