@@ -129,6 +129,51 @@ workspace, trace and checkpoint paths for each process. Each run's workspace is 
 under its output folder for inspection. Failed or stopped runs always fail grading,
 even if their files satisfy an artifact-only check.
 
+`evals/tasks.coding.jsonl` is a separate ten-task, Python-standard-library coding set:
+interval merging, pagination, CSV currency totals, TTL expiry, a multi-file API rename,
+retry repair, atomic config replacement, dependency ordering, a transactional SQLite
+migration, and a shared-classifier refactor. Every workspace includes `_check.py`;
+`evals/delivery.coding.json` exposes it as `run_checks("tests")`. The final grader runs
+trusted public tests plus additional cases, rejects changes to the supplied check,
+and requires the test process to finish all checks, not just exit zero. These checks
+are not a security sandbox for hostile code.
+Reference fixes and deliberately broken alternatives stay in `evals/coding_cases.py`,
+not in the exported workspace files. Regenerate the export with
+`python evals/coding_cases.py` and validate it offline with
+`python tests/run_offline.py coding_cases`. Validation exercises broken starters,
+reference fixes, near misses, alternative implementations and fail/repair/rerun cycles;
+it makes no model, provider or GPU calls. This validates the benchmark, not model coding
+ability. Default replay uses the orchestrator. Add `--coding` with the delivery config
+to run the same coding executor as chat and terminal: implementation, required gate
+checks, read-only independent review, then the operator's final grader. A rejected,
+failed or stopped executor cannot pass merely because its files satisfy the grader.
+Reports separate executor status from final grading and include reviewer/check results.
+This evaluates fresh tasks, not restart/cancel/resume or ten-user capacity.
+
+Prepare a model comparison without inference or check execution:
+
+```bash
+export AGENT_WORKSPACE=/tmp/coding-eval-workspace
+export AGENT_MAX_SECONDS=900 AGENT_MAX_TOTAL_TOKENS=100000 LLM_CALL_TIMEOUT=600
+export LLM_CONTEXT_WINDOW=32768 AGENT_CONTEXT_BUDGET=24000
+export LLM_TEMPERATURE=1.0 LLM_THINKING_SCOPE=task LLM_KEEP_REASONING=1
+for checkpoint in deepseek-ai/DeepSeek-V4-Flash-0731 deepseek-ai/DeepSeek-V4.1-Flash-1017; do
+  AGENT_EVAL_CHECKPOINT="$checkpoint" python harness/run_evals.py evals/tasks.coding.jsonl 3 \
+    --coding --delivery evals/delivery.coding.json --effort high --dry-run
+done
+```
+
+`--dry-run` reports planned runs and settings without changing the workspace or calling
+a model. Each model has 30 planned runs. Reports fingerprint the task set, delivery
+config, thinking config and extra request body, and record effective token, time,
+context, worker and step limits. `AGENT_EVAL_CHECKPOINT` and `AGENT_EVAL_REVISION` are
+operator-declared labels, not proof of the server's weights. Before an approved live
+comparison, pin and verify each served weight revision, select its matching thinking
+protocol, and keep task/effort/time/token budgets identical. Use separate workspace,
+trace and checkpoint paths per model and save the JSON reports; only then remove
+`--dry-run`. Model-specific reasoning controls need not have identical JSON, but their
+settings must be documented. No GPU installation or provisioning is performed here.
+
 None of this adds reasoning ability the model does not have. It helps a model use what
 it has: fewer slips, fewer early exits, a second look. If high effort still fails your
 evals, the next move is a stronger model, not a higher level.
