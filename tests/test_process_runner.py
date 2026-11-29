@@ -41,8 +41,17 @@ class ProcessRunnerTests(unittest.TestCase):
                     api.CloseHandle(handle)
         else:
             status = Path(f"/proc/{pid}/stat")
-            if status.exists():
-                self.assertEqual(status.read_text().split(")", 1)[1].split()[0], "Z")
+            deadline = time.monotonic() + 1
+            while True:
+                try:
+                    state = status.read_text().split(")", 1)[1].split()[0]
+                except (FileNotFoundError, ProcessLookupError):
+                    return
+                if state == "Z":
+                    return
+                if time.monotonic() >= deadline:
+                    self.fail(f"Child {pid} is still running: {state}")
+                time.sleep(0.01)
 
     def test_success_and_nonzero_exit_return_output(self):
         done = self.run_code("import sys; print('out'); print('err', file=sys.stderr); sys.exit(3)")

@@ -471,6 +471,7 @@ that GPU, so it cannot decide its own start.
 | `AGENT_MCP_CONFIG` | unset | Operator-controlled JSON file of approved servers and tool allowlists |
 | `AGENT_DELIVERY_CONFIG` | unset | Operator-controlled JSON file of pre-approved checks, git dir, remote and base branch for `deliver.py` |
 | `AGENT_MAX_SECONDS` | `900` | Shared agent-execution deadline; `0` disables it |
+| `LLM_CALL_TIMEOUT` | `600` | Limit for one model call, in seconds (more than 0, at most 86400; checked when a run or the chat server starts); a call that reaches it raises `TimeoutError`, unless the run's own time limit came first, which stops the run at its time budget |
 | `AGENT_MAX_TOTAL_TOKENS` | `100000` | Shared model-token allowance, including workers and summaries; `0` disables it |
 | `AGENT_MAX_COST_USD` | `0` | Optional estimated model-token cost limit, not GPU rental |
 | `LLM_INPUT_USD_PER_MILLION`, `LLM_OUTPUT_USD_PER_MILLION` | `0` | Endpoint token prices; both must be positive when a cost cap is set |
@@ -478,6 +479,7 @@ that GPU, so it cannot decide its own start.
 | `RUNPOD_POD_ID`, `RUNPOD_API_KEY` | unset | Set both to let the pod manager start and stop the pod |
 | `LLM_HEALTH_URL` | the pod's proxy `/health` | Readiness check |
 | `POD_IDLE_SECONDS` | `900` | Stop the pod after this much quiet |
+| `POD_STOP_SETTLE_SECONDS` | `300` | After an accepted stop, how long a healthy reply is not taken as proof the pod is running again |
 | `POD_START_TIMEOUT` | `1500` | Give up on a start after this many seconds |
 | `APPROVAL_TIMEOUT` | `300` | An unanswered approval counts as a refusal |
 

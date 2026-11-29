@@ -56,6 +56,7 @@ def sse(event: str, fragment: str) -> str:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    h.check_call_timeout(h.CALL_TIMEOUT)          # refuse to start rather than start a pod per request
     try:
         ACCESS.configure(os.environ.get("AGENT_CHAT_AUTH_CONFIG", ""), h.WORKSPACE)
         if CODING_CONFIG:
