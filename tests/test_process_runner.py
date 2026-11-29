@@ -31,7 +31,9 @@ class ProcessRunnerTests(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
-    def run_code(self, code, timeout=1, **options):
+    def run_code(self, code, timeout=30, **options):
+        # Under load the interpreter can take seconds to start, so the default timeout is only
+        # there to stop a hung test. A test that needs a timeout to fire sets its own.
         return runner.run([sys.executable, "-I", "-c", code], cwd=self.cwd,
                           env=dict(os.environ), timeout=timeout, **options)
 
@@ -86,12 +88,30 @@ class ProcessRunnerTests(unittest.TestCase):
         self.assertIn("out", done.stdout)
         self.assertIn("err", done.stdout)
 
-    def test_timeout_kills_descendants_holding_output_after_parent_exit(self):
-        code = "import subprocess,sys; from pathlib import Path; p=subprocess.Popen([sys.executable,'-c','import time; time.sleep(60)']); Path('pid').write_text(str(p.pid))"
+    def test_timeout_stops_a_process_that_runs_too_long(self):
+        # run()'s own timeout fires on time whether or not the interpreter has started by then.
         start = time.monotonic()
         with self.assertRaises(subprocess.TimeoutExpired):
-            self.run_code(code)
+            self.run_code("import time; time.sleep(60)", timeout=1)
         self.assertLess(time.monotonic() - start, 5)
+
+    def test_timeout_kills_descendants_holding_output_after_parent_exit(self):
+        # The child starts a grandchild that inherits its output, writes the grandchild's pid and
+        # exits. The grandchild keeps the output open, so only a timeout can end run(). remaining()
+        # sets that timeout to 1 second from when the pid file appears. That leaves the child time
+        # to exit, and a slow interpreter start cannot use it up before the grandchild exists.
+        code = ("import os, subprocess, sys; from pathlib import Path\n"
+                "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+                "Path('pid.part').write_text(str(p.pid)); os.replace('pid.part', 'pid')")
+        started = []
+        def remaining(cap):
+            if not started and (self.cwd / "pid").exists():
+                started.append(time.monotonic())
+            return started[0] + 1 - time.monotonic() if started else cap
+        with self.assertRaises(subprocess.TimeoutExpired):
+            self.run_code(code, remaining=remaining)
+        self.assertTrue(started, "run() timed out before the child wrote the grandchild's pid")
+        self.assertLess(time.monotonic() - started[0], 5)
         self.assert_child_stopped(int((self.cwd / "pid").read_text()))
 
     def test_normal_exit_also_cleans_background_descendants(self):
