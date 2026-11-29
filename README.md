@@ -127,7 +127,9 @@ measures whether the model can make a failing test suite pass when it can run th
 itself, the skill the delivery stages depend on. `--shard 0/2` and `--shard 1/2` split cases over two processes; use different
 workspace, trace and checkpoint paths for each process. Each run's workspace is retained
 under its output folder for inspection. Failed or stopped runs always fail grading,
-even if their files satisfy an artifact-only check.
+even if their files satisfy an artifact-only check. A run whose last independent review
+could not fit the reviewer's context window counts as invalid, not failed: that limit
+is the harness's, not the model's.
 
 `evals/tasks.coding.jsonl` is a separate ten-task, Python-standard-library coding set:
 interval merging, pagination, CSV currency totals, TTL expiry, a multi-file API rename,

@@ -46,6 +46,16 @@ def diagnose(case: dict, stage: str, err: BaseException) -> None:
           file=sys.stderr, flush=True)
 
 
+def review_did_not_fit(events: list[dict]) -> bool:
+    """Did the run's last independent review never start, because the task, the answer and the
+    evidence summary could not fit the reviewer's context window? That is a harness limit, not a
+    verdict on the work: review() returns FAIL and records a context_limit event for the reviewer.
+    A review that does start makes a model call, so a later review supersedes one that did not fit."""
+    reviewer = [e["event"] for e in events
+                if e.get("agent") == "reviewer" and e["event"] in ("model", "context_limit")]
+    return reviewer[-1:] == ["context_limit"]
+
+
 def run_case(case: dict, effort: str = "medium", tools: list[str] | None = None,
              assisted: bool = False, coding_mode: bool = False) -> dict:
     assert "eval" in h.WORKSPACE.name, "point AGENT_WORKSPACE at a dedicated eval folder"
@@ -109,6 +119,8 @@ def run_case(case: dict, effort: str = "medium", tools: list[str] | None = None,
                 if event["event"] == "budget_limit" and any(
                         not isinstance(event.get(key), str) for key in ("agent", "reason")):
                     raise ValueError("invalid budget event")
+                if event["event"] == "context_limit" and not isinstance(event.get("agent"), str):
+                    raise ValueError("invalid context event")
         except (OSError, ValueError):
             events, outcome, why = [], "invalid", "RUN FAILED: invalid runtime trace"
     if outcome == "fail":
@@ -116,6 +128,8 @@ def run_case(case: dict, effort: str = "medium", tools: list[str] | None = None,
                ({"main", "coding"} if coding_mode else {"main"})
                and e.get("reason") == "time budget" for e in events):
             outcome = "timeout"
+        elif review_did_not_fit(events):
+            outcome, why = "invalid", "RUN FAILED: the review did not fit the reviewer's context window"
         elif (not coding_mode or coding_status == "accepted") and not answer.startswith(("RUN FAILED:", "Stopped at")):
             try:
                 if "check_py" in case:

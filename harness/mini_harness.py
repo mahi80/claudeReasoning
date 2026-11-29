@@ -1446,6 +1446,9 @@ def review(task: str, answer: str, effort: str) -> str:
     except ValueError as err:
         if not str(err).startswith("Pinned task"):
             raise
+        # No reviewer ran: a harness limit, not a verdict. Evals read this event, not the text
+        # below, which a reviewer could write itself.
+        trace("context_limit", agent="reviewer")
         return ("FAIL\nThe task, the answer and the evidence summary do not fit the reviewer's "
                 "context window; shorten the task or raise LLM_CONTEXT_WINDOW.")
     finally:
