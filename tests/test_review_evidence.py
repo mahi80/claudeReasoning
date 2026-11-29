@@ -79,6 +79,69 @@ class ReviewEvidenceTests(unittest.TestCase):
         self.assertEqual(items[0]["result_chars"], len(self.budget.observations[0]["result"]))
         self.assertIn("characters clipped", items[0]["result"])
 
+    def test_a_brief_too_short_for_every_entry_keeps_both_ends_and_names_the_middle(self):
+        # Past about 55 records not even a bare entry for each fits. The brief keeps the first
+        # records and the last, such as the coding gate's check, and names the ones between.
+        self.budget.observations = [{"agent": "worker", "tool": "read_file", "arguments": json.dumps({"path": f"f{n}.txt"}),
+                                     "result": "retained result " * 20} for n in range(119)]
+        self.budget.observations.append({"agent": "gate", "tool": "run_checks",
+                                         "arguments": json.dumps({"name": "tests", "reason": "final coding gate"}),
+                                         "result": "exit=1\n2 failed"})
+        with patch.object(self.h, "run_agent", return_value="PASS") as agent:
+            self.h.review("review fixture", "answer", "xhigh")
+        activity = agent.call_args.args[0].split("\n\n[Runtime-observed tool activity]\n", 1)[1]
+        self.assertLessEqual(len(activity.encode("utf-8")), self.h.MAX_TOOL_CHARS)
+        brief = json.loads(activity)
+        indices = [item["index"] for item in brief["items"]]
+        head = next(n for n, index in enumerate(indices) if index != n)        # where the newest records start
+        first, last = indices[:head], indices[head:]
+        self.assertEqual(first, list(range(len(first))))
+        self.assertEqual(last, list(range(120 - len(last), 120)))
+        self.assertLessEqual(abs(len(first) - len(last)), 1)
+        self.assertGreater(len(first), 20)
+        self.assertEqual(brief["note"], f"Entries are shortened and records {len(first)} to {119 - len(last)} are left "
+                                        f"out: list_evidence(offset={len(first)}) lists them, read_evidence(index, "
+                                        "offset=0) reads each in full.")
+        self.assertEqual((brief["items"][-1]["agent"], brief["items"][-1]["failed"]), ("gate", True))
+        self.assertEqual(set(brief), {"total_records", "indexed", "note", "items"})
+        self.enable_evidence()                    # the named offset lists every record left out
+        offset, listed = len(first), []
+        while offset is not None and offset < last[0]:
+            page = json.loads(self.h.list_evidence(offset))
+            listed += [item["index"] for item in page["items"]]
+            offset = page["next_offset"]
+        self.assertEqual(listed[:last[0] - len(first)], list(range(len(first), last[0])))
+
+    def test_a_brief_with_room_for_one_entry_keeps_the_newest_record(self):
+        evidence = tuple({"agent": "worker", "tool": "read_file", "arguments": "{}", "result": "x" * 400} for _ in range(80))
+        for limit in range(300, 2000):
+            brief = json.loads(self.h.evidence_brief(evidence, limit))
+            if brief.get("items"):
+                break
+        self.assertEqual([item["index"] for item in brief["items"]], [79])
+        self.assertTrue(brief["note"].startswith("Entries are shortened and records 0 to 78 are left out: "
+                                                 "list_evidence(offset=0) lists them"))
+        self.assertLessEqual(len(self.h.evidence_brief(evidence, limit).encode("utf-8")), limit)
+        self.assertEqual(json.loads(self.h.evidence_brief(evidence, 100)), {"total_records": 80, "indexed": True})
+
+    def test_a_brief_naming_the_records_left_out_takes_the_room_a_listing_of_the_oldest_did(self):
+        # In a tight room the brief's length is what the reviewer's pages lose, and a few bytes
+        # more can make a review that just finished reach its step limit. So, from 10 to 99
+        # records, the note naming both ends needs exactly the room that c389ebc's note and its
+        # "more_from" offset did, and as many entries fit; one byte less fits none at all.
+        note = ("Entries are shortened. read_evidence(index, offset=0) returns one record in full; "
+                "list_evidence(offset=0) indexes every record.")
+        for total in (10, 30, 55, 99):
+            evidence = tuple({"agent": "worker", "tool": "read_file", "arguments": "{}", "result": "x" * 2000}
+                             for _ in range(total))
+            room = len(self.h.json_text({"total_records": total, "indexed": True, "note": note, "items": [],
+                                         "more_from": total}))
+            with self.subTest(total=total):
+                self.assertEqual(json.loads(self.h.evidence_brief(evidence, room))["items"], [])
+                self.assertEqual(json.loads(self.h.evidence_brief(evidence, room - 1)), {"total_records": total, "indexed": True})
+                entry = len(self.h.json_text(self.h.evidence_entry(total - 1, evidence[0], 0))) + 2
+                self.assertEqual(len(json.loads(self.h.evidence_brief(evidence, room + entry))["items"]), 1)
+
     def test_record_pages_fill_the_tool_limit(self):
         self.budget.observations[0]["result"] = "Use demo__add for sums. " * 900     # 21,600 characters
         self.enable_evidence()
@@ -937,6 +1000,139 @@ class ReviewEvidenceTests(unittest.TestCase):
             self.h.EVIDENCE_PAGE.reset(token)
         results = [m["content"] for m in messages[3:] if m["role"] == "tool"]
         self.assertTrue(results and all(r.startswith('{"index"') and json.loads(r)["content"] for r in results), results[:1])
+
+    def cut_turn(self, reads, room, others=0, review=True):
+        """One turn of `reads` parallel page reads and `others` directory listings fitted to `room`
+        request bytes, during a review or not: the messages sent and the context_fitted events."""
+        self.budget.observations = [{"agent": "worker", "tool": "read_file", "arguments": json.dumps({"path": f"f{n}.txt"}),
+                                     "result": "".join(f"record {n} line {m}\n" for m in range(60))} for n in range(reads)]
+        self.enable_evidence()
+        calls = [{"id": f"r{n}", "type": "function",
+                  "function": {"name": "read_evidence", "arguments": json.dumps({"index": n, "offset": 0})}} for n in range(reads)]
+        calls += [{"id": f"d{n}", "type": "function",
+                   "function": {"name": "list_dir", "arguments": json.dumps({"path": f"d{n}"})}} for n in range(others)]
+        turns = [{"role": "assistant", "content": None, "tool_calls": calls}]
+        turns += [{"role": "tool", "tool_call_id": f"r{n}", "content": self.h.read_evidence(n, 0)} for n in range(reads)]
+        turns += [{"role": "tool", "tool_call_id": f"d{n}", "content": "entry\n" * 40} for n in range(others)]
+        parts = []
+        token = self.h.EVIDENCE_PAGE.set((600, 512) if review else None)
+        try:
+            with patch.object(self.h, "CONTEXT_WINDOW", 4096 + 2048 + room), patch.object(
+                    self.h, "call_model", side_effect=AssertionError("unseen pages must not be folded")), patch.object(
+                    self.h, "trace", side_effect=lambda event, **data: parts.append(data) if event == "context_fitted" else None):
+                messages, kept, summary = self.h.prepare_context("system", "task", "", turns, "", [], 2048, 100000)
+        finally:
+            self.h.EVIDENCE_PAGE.reset(token)
+        self.assertLessEqual(self.h.prompt_size(messages, []), room)
+        return messages, parts
+
+    def shortened_notes(self, messages):
+        """The pages of a fitted turn, and each "shortened" note with the position of its page."""
+        pages = [json.loads(m["content"]) for m in messages[3:] if m["role"] == "tool" and m["content"].startswith("{")]
+        return pages, [(n, page["shortened"]) for n, page in enumerate(pages) if "shortened" in page]
+
+    def test_a_crowded_turn_cut_to_a_few_characters_a_page_names_its_pages(self):
+        # Twelve reads cut to one bound of a few characters a page and nothing dropped: without a
+        # note the reviewer would send the same turn again.
+        messages, parts = self.cut_turn(12, 4400)
+        self.assertEqual(parts[-1]["part"], "results")
+        self.assertEqual(len(messages[2]["tool_calls"]), 12)                  # nothing dropped
+        pages, notes = self.shortened_notes(messages)
+        self.assertEqual(len(pages), 12)
+        self.assertTrue(all(0 < len(page["content"]) < 100 for page in pages), [len(p["content"]) for p in pages])
+        self.assertEqual([n for n, _ in notes], [0])                         # one note, on the first page
+        named = re.fullmatch(r"12 pages in this turn were shortened for room; read on from their next_offset with "
+                             r"fewer calls beside them; read_evidence at index:offset ([\d:, ]+)", notes[0][1])
+        self.assertIsNotNone(named, notes[0][1])
+        self.assertEqual(named.group(1).split(", "), [f"{page['index']}:{page['next_offset']}" for page in pages])
+        self.assertTrue(all(page["next_offset"] == len(page["content"]) for page in pages))
+
+    def test_a_turn_cut_without_crowding_its_evidence_calls_carries_no_shortened_note(self):
+        # The reviewer's room holds three reads, so with three or fewer, or pages that still show
+        # more than the extra calls cost, sending fewer calls would not read more: the scenario
+        # matrix found that a note there only makes a reviewer slower.
+        for reads, room, others, review in ((3, 1600, 1, True), (3, 1200, 0, True), (12, 8000, 0, True), (12, 4400, 0, False)):
+            with self.subTest(reads=reads, room=room, others=others, review=review):
+                messages, parts = self.cut_turn(reads, room, others, review)
+                self.assertEqual(parts[-1]["part"], "results")
+                pages, notes = self.shortened_notes(messages)
+                self.assertEqual(len(pages), reads)
+                self.assertTrue(all(page["next_offset"] == len(page["content"]) for page in pages))   # every page was cut
+                self.assertEqual(notes, [])
+
+    def test_a_last_resort_that_keeps_every_read_names_the_pages_it_shortened(self):
+        # The results stage can step over the narrow band of bounds at which pages of a few
+        # characters fit (there a page is shorter than the note that would replace it), and the
+        # turn of notes alone may not fit either: then the last resort keeps every read at a few
+        # characters a page. Emulate that: nothing fits until the last resort builds a turn.
+        messages, _ = self.cut_turn(12, 4400)                                  # the pages, for the turn below
+        calls = [{"id": f"r{n}", "type": "function",
+                  "function": {"name": "read_evidence", "arguments": json.dumps({"index": n, "offset": 0})}} for n in range(12)]
+        turns = [{"role": "assistant", "content": None, "tool_calls": calls}]
+        turns += [{"role": "tool", "tool_call_id": f"r{n}", "content": self.h.read_evidence(n, 0)} for n in range(12)]
+        limit, started, parts, real_note = self.h.prompt_size(messages[2:], []), [], [], self.h.dropped_note
+
+        def dropped_note(*args):                       # called only as the last resort builds a turn
+            started.append(True)
+            return real_note(*args)
+        token = self.h.EVIDENCE_PAGE.set((600, 512))
+        try:
+            with patch.object(self.h, "dropped_note", side_effect=dropped_note), patch.object(
+                    self.h, "trace", side_effect=lambda event, **data: parts.append(data) if event == "context_fitted" else None):
+                fitted = self.h.fit_exchange(turns, lambda candidate: bool(started) and self.h.prompt_size(candidate, []) <= limit)
+        finally:
+            self.h.EVIDENCE_PAGE.reset(token)
+        self.assertEqual(parts, [{"part": "evidence only", "kept": 12, "dropped": 0}])
+        pages = [json.loads(m["content"]) for m in fitted[1:]]
+        self.assertTrue(all(page["content"] and "dropped" not in page for page in pages))
+        self.assertTrue(pages[0]["shortened"].startswith("12 pages in this turn were shortened for room"))
+        self.assertTrue(pages[0]["shortened"].endswith(
+            "read_evidence at index:offset " + ", ".join(f"{p['index']}:{p['next_offset']}" for p in pages)))
+        self.assertEqual(sum("shortened" in page for page in pages), 1)
+
+    def test_a_crowded_reviewer_that_reads_on_with_fewer_calls_finishes(self):
+        # Sixteen long records read sixteen at a time are cut to a few characters a page, dropping
+        # nothing. The turn says so, and a reviewer that then halves its reads finishes well within
+        # its step limit; without the note it sends the same crowded turn until the limit.
+        self.budget.observations = []
+        for n in range(16):
+            lines = [f"tests/test_{n}_{m}.py passed" for m in range(120)]
+            if n == 15:
+                lines[115] = "tests/test_15_115.py FAILED"
+            self.budget.observations.append({"agent": "worker", "tool": "run_shell",
+                                             "arguments": json.dumps({"command": f"pytest part {n}"}), "result": "\n".join(lines)})
+        outcomes = {}
+        for noted in (True, False):
+            state = {"width": 16, "cursor": dict.fromkeys(range(16), 0), "seen": dict.fromkeys(range(16), ""),
+                     "requests": 0, "notes": 0}
+
+            def model(messages, tools, max_tokens=4096, extras=None, state=state):
+                if messages[0]["content"].startswith("Summarise this agent transcript"):
+                    return self.h.Reply("SUMMARY: the records are being read page by page.", [])
+                state["requests"] += 1
+                newest = max(i for i, m in enumerate(messages) if m["role"] != "tool")
+                results = [m["content"] for m in messages[newest + 1:]]
+                if any("shortened for room" in r or "dropped for room" in r or r.startswith(self.h.NO_ROOM) for r in results):
+                    state["notes"] += 1
+                    state["width"] = max(1, state["width"] // 2)
+                for page in (json.loads(r) for r in results if r.startswith('{"index"')):
+                    if page["offset"] == state["cursor"][page["index"]]:
+                        state["seen"][page["index"]] += page["content"]
+                        state["cursor"][page["index"]] = page["next_offset"]
+                unread = [n for n in sorted(state["cursor"]) if state["cursor"][n] is not None]
+                if not unread:
+                    return self.h.Reply("FAIL" if "FAILED" in state["seen"][15] else "PASS", [])
+                return self.h.Reply("", [{"id": f"read{state['requests']}-{n}", "name": "read_evidence",
+                                          "arguments": json.dumps({"index": n, "offset": state["cursor"][n]})}
+                                         for n in unread[:state["width"]]])
+            with patch.object(self.h, "call_model", side_effect=model), patch.object(
+                    self.h, "with_shortened", self.h.with_shortened if noted else lambda turn, evidence: turn):
+                verdict = self.h.review("T" * 1000, "A" * 600, "max")
+            outcomes[noted] = (verdict.splitlines()[0], state["requests"], state["notes"])
+        self.assertEqual(outcomes[True][0], "FAIL")
+        self.assertLess(outcomes[True][1], 30, outcomes)
+        self.assertGreater(outcomes[True][2], 0)
+        self.assertTrue(outcomes[False][0].startswith("Stopped at the 40-step limit"), outcomes)
 
     def test_a_lone_index_entry_too_large_is_listed_narrower(self):
         self.budget.observations = [{"agent": "worker", "tool": "write_file",

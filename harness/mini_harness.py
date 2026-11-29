@@ -810,7 +810,9 @@ def fit_exchange(turns: list[dict], fits: Callable[[list[dict]], bool]) -> list[
     """The newest exchange (turns[0] is its assistant turn) shortened to fit instead of folded
     into a summary before the model has seen its results: first the reasoning kept with its
     calls, then its tool results to a common bound (evidence pages losing their end, others
-    marked), then the turn's own text and think thoughts. None if even that cannot fit."""
+    marked), then the turn's own text and think thoughts. During a review, a turn with more
+    evidence calls than its room holds names the pages it cut short (see with_shortened). None
+    if even that cannot fit."""
     if fits(turns):
         return turns
     head, rest = dict(turns[0]), list(turns[1:])
@@ -831,9 +833,16 @@ def fit_exchange(turns: list[dict], fits: Callable[[list[dict]], bool]) -> list[
 
     def cut(speaker: dict, bound: int) -> list[dict]:
         # Evidence pages lose their end, so they may go below the floor other results keep.
-        return [speaker] + [dict(m, content=shorten_result(
-                    m["content"], names.get(i), bound if names.get(i) in EVIDENCE_TOOLS else max(bound, 200)))
-                if i in results else m for i, m in enumerate(rest)]
+        turn, evidence = [speaker], []
+        for i, m in enumerate(rest):
+            if i in results:
+                tool = names.get(i)
+                if tool in EVIDENCE_TOOLS:
+                    evidence.append((len(turn), m["content"]))
+                m = dict(m, content=shorten_result(
+                    m["content"], tool, bound if tool in EVIDENCE_TOOLS else max(bound, 200)))
+            turn.append(m)
+        return with_shortened(turn, evidence)
 
     def shortened(speaker: dict) -> list[dict] | None:
         if fits([speaker] + rest):                    # shorter words may be all it takes
@@ -883,16 +892,19 @@ def fit_exchange(turns: list[dict], fits: Callable[[list[dict]], bool]) -> list[
             def kept_turn(kept: list[int], bound: int) -> list[dict]:
                 keep = set(kept)
                 note = dropped_note(calls, [k for k in range(len(calls)) if k not in keep])
-                return [dict(speaker, tool_calls=[speaker["tool_calls"][k] for k in kept])] + [
+                turn = [dict(speaker, tool_calls=[speaker["tool_calls"][k] for k in kept])] + [
                     dict(rest[answers[k]], content=with_note(piece(k, bound), note if n == 0 else ""))
                     for n, k in enumerate(kept)]
+                # Naming the dropped calls already says to send fewer; a turn that keeps every call
+                # may name the pages it shortened instead.
+                return turn if note else with_shortened(
+                    turn, [(n + 1, rest[answers[k]]["content"]) for n, k in enumerate(kept)])
 
             def with_pages(count: int) -> list[dict] | None:
                 # The largest bound at which the turn fits. Just above the size of a one-character
                 # page, a few bounds can fit again, because there a page is shorter than the note
-                # that replaces it. The search does not try to reach them: pages of a few characters
-                # with nothing dropped leave the reviewer no note, so it resends the same crowded
-                # turn, while a shorter run names the calls it drops.
+                # that replaces it. The search does not try to reach them: a shorter run that names
+                # the calls it drops shows longer pages than one cut to a few characters a page.
                 kept = evidence[:count]
                 low, high = 0, max(len(rest[answers[k]]["content"].encode("utf-8")) for k in kept) + 1
                 while high - low > 1:
@@ -956,7 +968,71 @@ def dropped_note(calls: list[dict], dropped: list[int]) -> str:
     return note
 
 
-def with_note(content: str, note: str) -> str:
+def shortened_page(before: str, after: str) -> dict | None:
+    """The evidence page `after` shows, if shortening the result `before` cut it to a shorter page."""
+    if after == before or not after.startswith("{"):
+        return None
+    try:
+        page = json.loads(after)
+    except ValueError:
+        return None
+    return page if isinstance(page, dict) and type(page.get("next_offset")) is int else None
+
+
+def shortened_note(pages: list[dict]) -> str:
+    """Name the evidence pages a reviewer turn shows cut short for room, each where it goes on.
+    Cut to a few characters a page with nothing dropped, a crowded turn would otherwise carry no
+    note, and the reviewer could send it again unchanged until its step limit."""
+    reads = [f"{p.get('index')}:{p['next_offset']}" for p in pages if "content" in p]
+    lists = [str(p["next_offset"]) for p in pages if "content" not in p]
+    note = (f"{len(pages)} pages in this turn were shortened for room; read on from their next_offset "
+            "with fewer calls beside them") if len(pages) > 1 else (
+            "1 page in this turn was shortened for room; read on from its next_offset with fewer calls beside it")
+    if reads:
+        note += f"; read_evidence at index:offset {', '.join(reads)}"
+    if lists:
+        note += f"; list_evidence at offset {', '.join(lists)}"
+    return note
+
+
+def evidence_cost(content: str) -> int:
+    """The request bytes an evidence page spends on the evidence it shows, escaped as the request
+    carries it (as page_fits measures pages): its cost less what it would cost empty."""
+    try:
+        page = json.loads(content) if content.startswith("{") else None
+    except ValueError:
+        page = None
+    if not isinstance(page, dict):
+        return 0
+    if isinstance(page.get("content"), str):
+        empty = dict(page, content="")
+    elif isinstance(page.get("items"), list):
+        empty = dict(page, items=[])
+    else:
+        return 0
+    return len(json.dumps(content)) - len(json.dumps(json_text(empty)))
+
+
+def with_shortened(turn: list[dict], evidence: list[tuple[int, str]]) -> list[dict]:
+    """The turn, during a review, with a note on its first shortened page naming every page it
+    shortened, if it makes more than three evidence calls and the evidence its pages show costs
+    the request less than its calls beyond three do. The reviewer's room holds three reads, so
+    then fewer calls show more; a note on a turn cut less makes an obedient reviewer slower, not
+    faster. `evidence` holds the position of each evidence result in the turn and its content
+    before it was shortened."""
+    if EVIDENCE_PAGE.get() is None or len(evidence) <= 3:
+        return turn
+    pages = [(at, page) for at, before in evidence
+             if (page := shortened_page(before, turn[at]["content"])) is not None]
+    if not pages or sum(evidence_cost(turn[at]["content"]) for at, _ in evidence) >= \
+            page_overhead(len(evidence)) - page_overhead(3):
+        return turn
+    at = pages[0][0]
+    note = shortened_note([page for _, page in pages])
+    return turn[:at] + [dict(turn[at], content=with_note(turn[at]["content"], note, "shortened"))] + turn[at + 1:]
+
+
+def with_note(content: str, note: str, field: str = "dropped") -> str:
     """A result with the harness's note added: as a field of a JSON page, after any other text."""
     if not note:
         return content
@@ -965,7 +1041,7 @@ def with_note(content: str, note: str) -> str:
     except ValueError:
         page = None
     if isinstance(page, dict):
-        return json_text(dict(page, dropped=note))
+        return json_text({**page, field: note})
     return f"{content}; {note}"
 
 
@@ -1349,7 +1425,8 @@ def evidence_entry(index: int, row: dict, width: int) -> dict:
 def evidence_brief(evidence: tuple[dict, ...], limit: int | None = None) -> str:
     """The evidence in the review brief, at most `limit` bytes (MAX_TOOL_CHARS by default):
     every record when they fit, otherwise an entry per record with arguments and results
-    shortened evenly, then as many bare entries as fit, and at the least the record count.
+    shortened evenly, then bare entries for as many of the first and the last records as fit,
+    naming the records left out between them, and at the least the record count.
     read_evidence reads the rest."""
     limit = MAX_TOOL_CHARS if limit is None else limit
     full = json_text(list(evidence))
@@ -1362,19 +1439,35 @@ def evidence_brief(evidence: tuple[dict, ...], limit: int | None = None) -> str:
                           "items": [evidence_entry(i, row, width) for i, row in enumerate(evidence)]})
         if len(text.encode("utf-8")) <= limit:
             return text
-    envelope = {"total_records": len(evidence), "indexed": True, "note": note, "items": [],
-                "more_from": len(evidence)}
-    used, items = len(json_text(envelope).encode("utf-8")), []
+
+    def left_out(first: int, last: int) -> str:
+        return (f"Entries are shortened and records {first} to {last} are left out: list_evidence(offset={first}) "
+                "lists them, read_evidence(index, offset=0) reads each in full.")
+    # Both ends, taken in turn from the newest: how the work began, and how it ended, such as
+    # the coding gate's checks, which come last. In a tight room the brief's length is what the
+    # pages lose, so this note is as long as the note and "more_from" offset of a brief that
+    # kept only the oldest records (for 10 to 99 records; a few bytes apart otherwise), and as
+    # many entries fit.
+    envelope = {"total_records": len(evidence), "indexed": True, "note": left_out(len(evidence), len(evidence)),
+                "items": []}
+    used, head, tail, first, last = len(json_text(envelope).encode("utf-8")), 0, len(evidence) - 1, [], []
     if used > limit:
         return json.dumps({"total_records": len(evidence), "indexed": True})
-    for i, row in enumerate(evidence):
-        entry = evidence_entry(i, row, 0)
+    while head <= tail:
+        newest = len(last) <= len(first)
+        index = tail if newest else head
+        entry = evidence_entry(index, evidence[index], 0)
         cost = len(json_text(entry).encode("utf-8")) + 2
         if used + cost > limit:
             break
-        items.append(entry)
         used += cost
-    return json_text({**envelope, "items": items, "more_from": len(items)})
+        if newest:
+            last.append(entry)
+            tail -= 1
+        else:
+            first.append(entry)
+            head += 1
+    return json_text({**envelope, "note": left_out(head, tail), "items": first + last[::-1]})
 
 
 REVIEWER_SYSTEM = (
