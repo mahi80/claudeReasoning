@@ -515,6 +515,13 @@ def prompt_size(messages: list[dict], tools: list[Tool]) -> int:
     return len(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
 
 
+def is_sdk_timeout(err: BaseException) -> bool:
+    """APITimeoutError, or httpx's own timeout, which openai 2.x lets out of a stream that has
+    started. httpx is loaded whenever it raised one, so it is not imported for this."""
+    httpx = sys.modules.get("httpx")
+    return isinstance(err, APITimeoutError) or (httpx is not None and isinstance(err, httpx.TimeoutException))
+
+
 def call_model(messages: list[dict], tools: list[Tool], max_tokens: int = 4096,
                extras: dict | None = None) -> Reply:
     """One streamed completion.
@@ -580,7 +587,7 @@ def call_model(messages: list[dict], tools: list[Tool], max_tokens: int = 4096,
             except Exception as stream_error:
                 # The reply was complete, with only the usage chunk to come, when the timer
                 # closed the stream or the SDK's read timeout fired: keep the reply.
-                late = expired.is_set() or isinstance(stream_error, APITimeoutError)
+                late = expired.is_set() or is_sdk_timeout(stream_error)
                 if isinstance(stream_error, BudgetExceeded) or not (finished and late):
                     raise
             finally:
@@ -594,7 +601,7 @@ def call_model(messages: list[dict], tools: list[Tool], max_tokens: int = 4096,
         if budget:
             budget.settle(reservation, None)
         time_left(CALL_TIMEOUT)               # the shared deadline, if it passed, wins
-        timed_out = expired.is_set() or isinstance(err, (TimeoutError, APITimeoutError))
+        timed_out = expired.is_set() or isinstance(err, TimeoutError) or is_sdk_timeout(err)
         if (budget and timed_out and budget.deadline is not None
                 and budget.deadline - time.monotonic() <= 1):
             # The run's deadline ended this call; the timer or a socket timeout can fire a
