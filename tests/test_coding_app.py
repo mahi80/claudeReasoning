@@ -453,7 +453,7 @@ class CodingAppTests(unittest.TestCase):
             self.assertEqual(store.get(run)["status"], "running")
             saved = json.loads((state / "checkpoints" / f"{run}.json").read_text())
             self.assertEqual(saved["format"], 2)
-            process.terminate()
+            process.kill()
             process.wait(timeout=10)
             process = launch()
             self.assertEqual(store.get(run)["status"], "interrupted")
