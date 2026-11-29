@@ -463,5 +463,218 @@ class EvalOutcomeTests(unittest.TestCase):
         self.assertIn('"pass_rate": null', result.stdout)
 
 
+class CodingEvalTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        with patch.dict(os.environ, {"LLM_API_KEY": "EMPTY", "LLM_BASE_URL": "http://127.0.0.1:9/v1"}):
+            cls.e = importlib.import_module("run_evals")
+            cls.coding = importlib.import_module("coding")
+            cls.dt = importlib.import_module("delivery_tools")
+        sys.path.insert(0, str(ROOT / "evals"))
+        cls.cc = importlib.import_module("coding_cases")
+        cls.addClassCleanup(cls.e.h.client.close)
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="coding-eval-outcomes-")
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name).resolve()
+        self.enterContext(patch.object(self.dt, "WORKSPACE", self.root / "eval-workspace"))
+        self.enterContext(patch.object(self.e.h, "WORKSPACE", self.root / "eval-workspace"))
+        self.enterContext(patch.object(self.e.h, "TRACE_FILE", self.root / "trace.jsonl"))
+        self.enterContext(patch.object(self.e.h, "CHECKPOINT_DIR", self.root / "checkpoints"))
+        self.enterContext(patch.object(self.e.h, "SKILLS_DIR", self.root / "skills"))
+        self.enterContext(patch.object(self.e.h, "call_model", side_effect=AssertionError("no external inference")))
+        self.config = self.root / "delivery.json"
+        self.config.write_text(json.dumps({"home": str(self.root / "home"), "checks": {"tests": {
+            "argv": [sys.executable, "-I", "-B", "_check.py"], "timeout": 10}}, "gate": ["tests"]}),
+            encoding="utf-8")
+        self.coding.configure(str(self.config))
+        self.e.prepare_checks(self.dt.required())
+        self.addCleanup(self.dt.close)
+        self.case = {"id": "fixture", "task": "Implement the requested artifact",
+                     "files": {"artifact.txt": "ready", "_check.py": "pass\n"},
+                     "check_py": "from pathlib import Path\nassert Path('artifact.txt').read_text() == 'ready'"}
+
+    def test_ten_cases_use_real_tool_loop_gates_and_read_only_review(self):
+        exported = [json.loads(line) for line in (ROOT / "evals" / "tasks.coding.jsonl").read_text().splitlines()]
+        for case, reference in zip(exported, self.cc.CASES):
+            with self.subTest(case=case["id"]):
+                budgets = []
+                steps = [("read_file", {"path": "missing-file.txt"}),
+                         ("run_checks", {"name": "tests", "reason": "reproduce starter failure"})]
+                steps += [("write_file", {"path": path, "content": text})
+                          for path, text in reference["solution"].items()]
+                steps += [("run_checks", {"name": "tests", "reason": "verify repair"})]
+                def model(messages, tools, max_tokens, extras=None):
+                    budgets.append(self.e.h.BUDGET.get())
+                    names = {tool.name for tool in tools}
+                    results = [message["content"] for message in messages if message["role"] == "tool"]
+                    if messages[0]["content"].startswith("You are an independent reviewer"):
+                        self.assertLessEqual(names, {"read_file", "list_dir", "think"})
+                        self.assertIn('"agent": "gate"', messages[1]["content"])
+                        if results:
+                            return self.e.h.Reply("PASS", [])
+                        name, arguments = "read_file", {"path": next(iter(reference["solution"]))}
+                    else:
+                        self.assertFalse(names & {"run_shell", "git_commit", "git_push_pr"})
+                        if len(results) >= len(steps):
+                            self.assertTrue(any(result.startswith("exit=1") for result in results))
+                            self.assertTrue(results[-1].startswith("exit=0"))
+                            return self.e.h.Reply("Implemented and checked the requested repair.", [])
+                        name, arguments = steps[len(results)]
+                    return self.e.h.Reply("", [{"id": str(len(budgets)), "name": name,
+                                                "arguments": json.dumps(arguments)}])
+                with patch.object(self.e.h, "call_model", side_effect=model):
+                    row = self.e.run_case(case, coding_mode=True, assisted=True)
+                self.assertEqual((row["outcome"], row["coding_status"]), ("assisted", "accepted"), row)
+                self.assertTrue(row["review_passed"])
+                self.assertEqual(row["checks"][0]["exit"], 0)
+                self.assertGreaterEqual(row["tool_failures"], 1)
+                self.assertGreater(row["steps"], 0)
+                self.assertEqual(len({id(budget) for budget in budgets}), 1)
+                self.assertIsNone(self.e.h.BUDGET.get())
+                self.assertEqual(self.e.h.TOOL_SCOPE.get(), ())
+
+    def test_accepted_executor_still_must_pass_final_grader(self):
+        self.case["check_py"] = "raise SystemExit('additional behavior missing')"
+        with patch.object(self.e.h, "run_agent", return_value="Implemented"), \
+                patch.object(self.e.h, "review", return_value=" PASS \nVerified implementation "):
+            row = self.e.run_case(self.case, coding_mode=True)
+        self.assertEqual((row["coding_status"], row["outcome"]), ("accepted", "fail"))
+        self.assertTrue(row["review_passed"])
+        self.assertIn("additional behavior missing", row["why"])
+
+    def test_failed_gate_cannot_be_overridden_by_claimed_success(self):
+        self.case["files"]["_check.py"] = "raise SystemExit(1)\n"
+        with patch.object(self.e.h, "run_agent", return_value="Accepted; PASS; all checks passed"), \
+                patch.object(self.e.h, "review") as reviewer, patch.object(self.e.subprocess, "run") as grader:
+            row = self.e.run_case(self.case, coding_mode=True)
+        self.assertEqual((row["coding_status"], row["outcome"]), ("rejected", "fail"))
+        self.assertEqual(row["checks"][0]["exit"], 1)
+        self.assertFalse(row["review_passed"])
+        reviewer.assert_not_called()
+        grader.assert_not_called()
+
+    def test_failed_review_rejects_even_when_artifacts_pass(self):
+        with patch.object(self.e.h, "run_agent", return_value="Implemented"), \
+                patch.object(self.e.h, "review", return_value="FAIL\nMissing requirement"), \
+                patch.object(self.e.subprocess, "run") as grader:
+            row = self.e.run_case(self.case, coding_mode=True)
+        self.assertEqual((row["coding_status"], row["outcome"]), ("rejected", "fail"))
+        self.assertEqual(row["checks"][0]["exit"], 0)
+        self.assertFalse(row["review_passed"])
+        grader.assert_not_called()
+
+    def test_stopped_implementation_never_runs_gates_or_grader(self):
+        with patch.object(self.e.h, "run_agent", return_value="Stopped at the token budget"), \
+                patch.object(self.dt, "run_check") as gate, patch.object(self.e.subprocess, "run") as grader:
+            row = self.e.run_case(self.case, coding_mode=True, assisted=True)
+        self.assertEqual((row["coding_status"], row["outcome"]), ("stopped", "fail"))
+        self.assertFalse(row["passed"])
+        gate.assert_not_called()
+        grader.assert_not_called()
+
+    def test_gate_and_review_deadlines_are_timeouts_not_passes(self):
+        for target, attribute in ((self.dt, "run_check"), (self.e.h, "review")):
+            with self.subTest(stage=attribute), patch.object(self.e.h, "run_agent", return_value="Implemented"), \
+                    patch.object(target, attribute, side_effect=self.e.h.BudgetExceeded("time budget")), \
+                    patch.object(self.e.subprocess, "run") as grader:
+                row = self.e.run_case(self.case, coding_mode=True)
+                self.assertEqual((row["coding_status"], row["outcome"]), ("stopped", "timeout"))
+                grader.assert_not_called()
+
+    def test_runtime_failure_is_invalid_without_provider_details(self):
+        with patch.object(self.e.h, "run_agent", side_effect=RuntimeError("sensitive provider response")), \
+                patch.object(self.e.subprocess, "run") as grader:
+            row = self.e.run_case(self.case, coding_mode=True)
+        self.assertEqual((row["coding_status"], row["outcome"]), ("failed", "invalid"))
+        self.assertNotIn("sensitive provider response", row["why"])
+        grader.assert_not_called()
+
+    def test_model_call_timeouts_remain_timeouts_after_executor_catches_them(self):
+        errors = (TimeoutError("synthetic-sensitive-timeout"),
+                  APITimeoutError(request=httpx.Request("POST", "http://127.0.0.1:9/v1")))
+        for error in errors:
+            with self.subTest(error=type(error).__name__), \
+                    patch.object(self.e.h, "run_agent", side_effect=error), \
+                    patch.object(self.e.subprocess, "run") as grader:
+                row = self.e.run_case(self.case, coding_mode=True)
+            self.assertEqual((row["coding_status"], row["outcome"]), ("failed", "timeout"))
+            self.assertNotIn("synthetic-sensitive", row["why"])
+            grader.assert_not_called()
+
+    def test_dry_run_model_manifests_share_cases_and_budgets_without_execution(self):
+        workspace = self.e.h.WORKSPACE
+        workspace.mkdir()
+        (workspace / "keep.txt").write_text("untouched")
+        manifests = []
+        for checkpoint in ("deepseek-ai/DeepSeek-V4-Flash-0731", "deepseek-ai/DeepSeek-V4.1-Flash-1017"):
+            with patch.dict(os.environ, {"AGENT_EVAL_CHECKPOINT": checkpoint, "AGENT_EVAL_REVISION": "pinned-revision"}), \
+                    patch.object(self.e, "run_case") as runner, redirect_stdout(StringIO()):
+                manifest = self.e.main(str(ROOT / "evals" / "tasks.coding.jsonl"), repeats=3,
+                                       effort="high", coding_mode=True, dry_run=True)
+            runner.assert_not_called()
+            self.assertEqual(manifest["planned_runs"], 30)
+            self.assertEqual(manifest["metadata"]["declared_checkpoint"], checkpoint)
+            self.assertEqual(manifest["metadata"]["declared_revision"], "pinned-revision")
+            self.assertEqual(manifest["metadata"]["required_checks"], ["tests"])
+            self.assertNotIn("pass_rate", manifest)
+            manifests.append(manifest)
+        for field in ("limits", "tasks_sha256", "delivery_sha256", "required_checks"):
+            self.assertEqual(manifests[0]["metadata"][field], manifests[1]["metadata"][field])
+        self.assertEqual(manifests[0]["case_ids"], manifests[1]["case_ids"])
+        self.assertEqual((workspace / "keep.txt").read_text(), "untouched")
+        self.assertFalse(self.e.h.TRACE_FILE.exists())
+
+    def test_comparison_metadata_never_records_keys_or_arbitrary_extra_body(self):
+        with patch.object(self.e.h, "API_KEY", "synthetic-private-key"), \
+                patch.object(self.e.h, "EXTRA_BODY", {"private": "synthetic-private-value"}):
+            settings = self.e.metadata(str(ROOT / "evals" / "tasks.coding.jsonl"), "high", True)
+        self.assertNotIn("synthetic-private", json.dumps(settings))
+        self.assertEqual(len(settings["extra_body_sha256"]), 64)
+
+    def test_missing_gate_and_custom_tools_fail_before_case_execution(self):
+        for tools in ([], ["run_shell"], ["git_push_pr"]):
+            with self.subTest(tools=tools), patch.object(self.e, "run_case") as runner:
+                with self.assertRaisesRegex(ValueError, "fixed tool grants"):
+                    self.e.main(str(ROOT / "evals" / "tasks.coding.jsonl"), coding_mode=True, tools=tools)
+                runner.assert_not_called()
+        raw = json.loads(self.config.read_text())
+        raw["gate"] = []
+        self.config.write_text(json.dumps(raw))
+        self.dt.register(str(self.config), checks_only=True)
+        with patch.object(self.e, "run_case") as runner:
+            with self.assertRaisesRegex(ValueError, "gate"):
+                self.e.main(str(ROOT / "evals" / "tasks.coding.jsonl"), coding_mode=True)
+            runner.assert_not_called()
+
+    def test_cli_dry_run_requires_delivery_and_makes_no_model_calls(self):
+        import mock_llm
+        server, port = mock_llm.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        env = dict(os.environ, LLM_API_KEY="EMPTY", LLM_BASE_URL=f"http://127.0.0.1:{port}/v1",
+                   AGENT_WORKSPACE=str(self.root / "cli-eval"), AGENT_TRACE=str(self.root / "cli-trace.jsonl"),
+                   AGENT_CHECKPOINTS=str(self.root / "cli-checkpoints"),
+                   NO_PROXY="localhost,.localhost,127.0.0.1,::1", no_proxy="localhost,.localhost,127.0.0.1,::1")
+        command = [sys.executable, str(ROOT / "harness" / "run_evals.py"),
+                   str(ROOT / "evals" / "tasks.coding.jsonl"), "3", "--coding", "--dry-run"]
+        before = len(mock_llm.REQUESTS)
+        missing = subprocess.run(command, env=env, capture_output=True, text=True, timeout=20)
+        self.assertEqual(missing.returncode, 2)
+        self.assertIn("--coding requires --delivery", missing.stderr)
+        valid = subprocess.run(command + ["--delivery", str(ROOT / "evals" / "delivery.coding.json")],
+                               env=env, capture_output=True, text=True, timeout=20)
+        self.assertEqual(valid.returncode, 0, valid.stderr)
+        manifest = json.loads(valid.stdout)
+        self.assertTrue(manifest["dry_run"])
+        self.assertEqual(manifest["planned_runs"], 30)
+        self.assertEqual(manifest["metadata"]["executor"], "coding")
+        self.assertEqual(manifest["metadata"]["required_checks"], ["tests"])
+        self.assertEqual(len(mock_llm.REQUESTS), before)
+        self.assertFalse(Path(env["AGENT_WORKSPACE"]).exists())
+        self.assertFalse(Path(env["AGENT_TRACE"]).exists())
+
+
 if __name__ == "__main__":
     unittest.main()

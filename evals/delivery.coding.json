@@ -1,0 +1,7 @@
+{
+  "home": "coding-eval-home",
+  "checks": {
+    "tests": {"argv": ["python", "-I", "-B", "_check.py"], "timeout": 10}
+  },
+  "gate": ["tests"]
+}
