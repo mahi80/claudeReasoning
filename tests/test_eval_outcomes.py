@@ -510,7 +510,7 @@ class CodingEvalTests(unittest.TestCase):
                     names = {tool.name for tool in tools}
                     results = [message["content"] for message in messages if message["role"] == "tool"]
                     if messages[0]["content"].startswith("You are an independent reviewer"):
-                        self.assertLessEqual(names, {"read_file", "list_dir", "think"})
+                        self.assertLessEqual(names, {"read_file", "list_dir", "think", "list_evidence", "read_evidence"})
                         self.assertIn('"agent": "gate"', messages[1]["content"])
                         if results:
                             return self.e.h.Reply("PASS", [])
