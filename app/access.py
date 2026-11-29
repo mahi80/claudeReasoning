@@ -31,7 +31,7 @@ class Access:
     def configure(self, path: str, workspace: Path) -> None:
         if not path:
             raise ValueError("Chat requires AGENT_CHAT_AUTH_CONFIG")
-        source = Path(path).resolve()
+        source, workspace = Path(path).resolve(), Path(workspace).resolve()
         if source == workspace or workspace in source.parents:
             raise ValueError("Chat authentication configuration must be outside the workspace")
         config = json.loads(source.read_text(encoding="utf-8"))
