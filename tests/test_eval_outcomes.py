@@ -110,20 +110,43 @@ class RaisesOnRead(EndsWhenClosed):
 
 class TimesOutAfter(EndsWhenClosed):
     """A model stream that yields its chunks, waits, then fails with the given error, the
-    way the SDK's read timeout ends a stream."""
+    way the SDK's read timeout ends a stream. Given a Clock, it moves that clock on instead
+    of waiting, so the call timer has no time to fire first."""
 
-    def __init__(self, error, after, *chunks):
+    def __init__(self, error, after, *chunks, clock=None):
         super().__init__(*chunks)
-        self.error, self.after = error, after
+        self.error, self.after, self.clock = error, after, clock
 
     def __iter__(self):
         yield from self.chunks
-        time.sleep(self.after)
+        if self.clock:
+            self.clock.skipped += self.after
+        else:
+            time.sleep(self.after)
         raise self.error
+
+
+class Clock:
+    """mini_harness's time module for one test: the real one, except that monotonic() runs
+    ahead by the seconds a stream skipped instead of waiting for them."""
+
+    def __init__(self):
+        self.skipped = 0.0
+
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+    def monotonic(self):
+        return time.monotonic() + self.skipped
 
 
 def sdk_timeout():
     return APITimeoutError(httpx.Request("POST", "http://127.0.0.1:9/v1"))
+
+
+def httpx_timeout():
+    """The read timeout openai 2.x lets out of a stream that has started, unwrapped."""
+    return httpx.ReadTimeout("timed out", request=httpx.Request("POST", "http://127.0.0.1:9/v1"))
 
 
 def chunk(content, finish=None):
@@ -239,6 +262,17 @@ class EvalOutcomeTests(unittest.TestCase):
         self.assertIsInstance(caught.exception.__cause__, APITimeoutError)
         self.assertFalse(self.budget.stopped)
 
+    def test_httpx_read_timeout_at_the_call_limit_becomes_the_call_timeout(self):
+        # openai 2.x lets httpx's own read timeout out of a stream that has started. The
+        # stream moves the harness's clock to the limit instead of waiting, so that timeout,
+        # not the call timer, ends the call every time.
+        clock = Clock()
+        with patch.object(self.e.h, "time", clock), self.assertRaisesRegex(
+                TimeoutError, r"exceeded its 1-second limit \(ReadTimeout\)") as caught:
+            self.call_with(TimesOutAfter(httpx_timeout(), 1.0, clock=clock))
+        self.assertIsInstance(caught.exception.__cause__, httpx.ReadTimeout)
+        self.assertFalse(self.budget.stopped)
+
     def test_early_sdk_timeout_is_left_as_the_sdk_reported_it_even_late_in_a_run(self):
         # 300 s are left, less than the 600-second call limit: a connection the system gave
         # up on early is neither the run's deadline nor the call's limit.
@@ -246,13 +280,28 @@ class EvalOutcomeTests(unittest.TestCase):
             self.call_with(RaisesOnRead(sdk_timeout()), call_timeout=600.0, run_seconds=300.0)
         self.assertFalse(self.budget.stopped)
 
+    def test_early_httpx_read_timeout_is_left_as_httpx_reported_it(self):
+        with self.assertRaises(httpx.ReadTimeout):
+            self.call_with(RaisesOnRead(httpx_timeout()), call_timeout=600.0, run_seconds=300.0)
+        self.assertFalse(self.budget.stopped)
+
     def test_timeout_at_the_run_deadline_stops_the_run(self):
         with self.assertRaises(self.e.h.BudgetExceeded):
             self.call_with(TimesOutAfter(sdk_timeout(), 0.7), call_timeout=600.0, run_seconds=1.0)
         self.assertEqual(self.budget.stopped, "time budget")
 
+    def test_httpx_read_timeout_at_the_run_deadline_stops_the_run(self):
+        clock = Clock()
+        with patch.object(self.e.h, "time", clock), self.assertRaises(self.e.h.BudgetExceeded):
+            self.call_with(TimesOutAfter(httpx_timeout(), 0.7, clock=clock), call_timeout=600.0, run_seconds=1.0)
+        self.assertEqual(self.budget.stopped, "time budget")
+
     def test_complete_reply_survives_the_sdk_read_timeout(self):
         reply = self.call_with(TimesOutAfter(sdk_timeout(), 0, chunk("done", finish="stop")))
+        self.assertEqual(reply.text, "done")
+
+    def test_complete_reply_survives_an_httpx_read_timeout(self):
+        reply = self.call_with(TimesOutAfter(httpx_timeout(), 0, chunk("done", finish="stop")))
         self.assertEqual(reply.text, "done")
 
     def test_stream_that_keeps_sending_past_the_limit_is_ended_by_the_timer(self):

@@ -13,6 +13,16 @@ sys.path.insert(0, str(ROOT / "harness"))
 import process_runner as runner
 
 
+def kernel32():
+    import ctypes
+    api = ctypes.WinDLL("kernel32", use_last_error=True)
+    api.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
+    api.OpenProcess.restype = ctypes.c_void_p
+    api.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+    api.CloseHandle.argtypes = [ctypes.c_void_p]
+    return api
+
+
 class ProcessRunnerTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="process-runner-")
@@ -25,14 +35,31 @@ class ProcessRunnerTests(unittest.TestCase):
         return runner.run([sys.executable, "-I", "-c", code], cwd=self.cwd,
                           env=dict(os.environ), timeout=timeout, **options)
 
+    def watch(self, pid):
+        """What assert_exited() needs, taken while process `pid` still runs."""
+        if os.name != "nt":
+            return pid
+        api = kernel32()
+        handle = api.OpenProcess(0x100000, False, pid)          # SYNCHRONIZE
+        self.assertTrue(handle, f"cannot open process {pid}")
+        self.addCleanup(api.CloseHandle, handle)
+        return handle
+
+    def assert_exited(self, child):
+        """The process watch() was given has exited already: no grace period."""
+        if os.name == "nt":
+            self.assertEqual(kernel32().WaitForSingleObject(child, 0), 0,
+                             "the child was still running when run() returned")
+            return
+        try:
+            state = Path(f"/proc/{child}/stat").read_text().split(")", 1)[1].split()[0]
+        except (FileNotFoundError, ProcessLookupError):
+            return
+        self.assertEqual(state, "Z", f"child {child} was still running when run() returned")
+
     def assert_child_stopped(self, pid):
         if os.name == "nt":
-            import ctypes
-            api = ctypes.WinDLL("kernel32", use_last_error=True)
-            api.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
-            api.OpenProcess.restype = ctypes.c_void_p
-            api.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
-            api.CloseHandle.argtypes = [ctypes.c_void_p]
+            api = kernel32()
             handle = api.OpenProcess(0x100000, False, pid)
             if handle:
                 try:
@@ -73,10 +100,24 @@ class ProcessRunnerTests(unittest.TestCase):
         self.assert_child_stopped(int((self.cwd / "pid").read_text()))
 
     def test_output_limit_stops_a_print_loop(self):
+        # The child writes its pid and waits for 'go' before it prints. run() calls remaining()
+        # while the child runs, and that takes a handle to the child before letting it go, so the
+        # test can check that the child has exited by the time run() returns.
+        code = ("import os, time; from pathlib import Path\n"
+                "Path('pid.part').write_text(str(os.getpid())); os.replace('pid.part', 'pid')\n"
+                "while not Path('go').exists(): time.sleep(0.01)\n"
+                "while True: os.write(1, b'x'*8192)")
+        child = []
+        def remaining(cap):
+            if not child and (self.cwd / "pid").exists():
+                child.append(self.watch(int((self.cwd / "pid").read_text())))
+                (self.cwd / "go").touch()
+            return cap
         start = time.monotonic()
         with self.assertRaises(runner.OutputLimitExceeded):
-            self.run_code("import os;\nwhile True: os.write(1, b'x'*8192)", timeout=10)
+            self.run_code(code, timeout=10, remaining=remaining)
         self.assertLess(time.monotonic() - start, 5)
+        self.assert_exited(child[0])
 
     def test_cancel_callback_stops_a_running_process_tree(self):
         class Cancelled(RuntimeError):
