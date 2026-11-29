@@ -377,6 +377,33 @@ class EvalOutcomeTests(unittest.TestCase):
                 self.assertEqual(self.run_case()["outcome"], "fail")
         self.checker.assert_not_called()
 
+    def test_review_limit_reached_on_a_review_that_cannot_fit_is_invalid(self):
+        def stop(*args, **kwargs):          # what the loop records when its last review cannot start
+            self.e.h.trace("context_limit", agent="reviewer")
+            self.e.h.trace("review", passed=False, verdict="FAIL\nThe task, the answer and the evidence summary do not fit")
+            self.e.h.trace("review_limit", agent="main")
+            return "Stopped at the independent-review limit without a PASS verdict. FAIL"
+        self.agent.side_effect = stop
+        row = self.run_case()
+        self.assertEqual(row["outcome"], "invalid")
+        self.assertEqual(row["why"], "RUN FAILED: the review did not fit the reviewer's context window")
+        self.checker.assert_not_called()
+
+    def test_a_review_that_starts_supersedes_one_that_could_not_fit(self):
+        for passed, outcome in ((True, "pass"), (False, "fail")):
+            with self.subTest(passed=passed):
+                def recover(*args, passed=passed, **kwargs):     # a shorter answer, reviewed for real
+                    self.e.h.trace("context_limit", agent="reviewer")
+                    self.e.h.trace("review", passed=False, verdict="FAIL")
+                    self.e.h.trace("model", agent="reviewer", step=1, output_tokens=1, reasoning_chars=0)
+                    self.e.h.trace("review", passed=passed, verdict="PASS" if passed else "FAIL\nMissing requirement")
+                    if passed:
+                        return "completed"
+                    self.e.h.trace("review_limit", agent="main")
+                    return "Stopped at the independent-review limit without a PASS verdict. FAIL\nMissing requirement"
+                self.agent.side_effect = recover
+                self.assertEqual(self.run_case()["outcome"], outcome)
+
     def test_grader_timeout_is_timeout(self):
         self.checker.side_effect = subprocess.TimeoutExpired("fixture grader", 120)
         row = self.run_case()
@@ -434,7 +461,7 @@ class EvalOutcomeTests(unittest.TestCase):
 
     def test_malformed_trace_is_invalid_instead_of_unverified_success(self):
         for text in ("not json", "null", "[]", "{}", '{"event":"model"}',
-                     '{"event":"tool","failed":1}', '{"event":"budget_limit"}'):
+                     '{"event":"tool","failed":1}', '{"event":"budget_limit"}', '{"event":"context_limit"}'):
             with self.subTest(text=text):
                 self.e.h.TRACE_FILE.write_text("", encoding="utf-8")
                 self.agent.side_effect = lambda *args, **kwargs: (
@@ -613,6 +640,53 @@ class CodingEvalTests(unittest.TestCase):
         self.assertEqual(row["checks"][0]["exit"], 0)
         self.assertFalse(row["review_passed"])
         grader.assert_not_called()
+
+    def report_with_real_review(self, verdict: str) -> tuple[dict, object]:
+        """Score the case through main() with a stub implementation, the real gate checks and the
+        real review(), whose reviewer model would reply `verdict`."""
+        path = self.root / "cases.jsonl"
+        path.write_text(json.dumps(self.case), encoding="utf-8")
+        real = self.e.h.run_agent
+
+        def agent(task, system, tools, label="main", **kwargs):
+            return real(task, system, tools, label=label, **kwargs) if label == "reviewer" else "Implemented"
+
+        def reviewer(messages, tools, max_tokens, extras=None):
+            self.assertTrue(messages[0]["content"].startswith("You are an independent reviewer"))
+            return self.e.h.Reply(verdict, [])
+
+        with patch.object(self.e.h, "run_agent", side_effect=agent), \
+                patch.object(self.e.h, "call_model", side_effect=reviewer) as model, \
+                patch.object(self.e.subprocess, "run") as grader, redirect_stdout(StringIO()):
+            report = self.e.main(str(path), coding_mode=True)
+        grader.assert_not_called()                       # a rejected run never reaches the grader
+        return report, model
+
+    def test_review_that_cannot_fit_is_invalid_not_a_failure(self):
+        self.case["task"] = "Implement the requested artifact. " + "T" * self.e.h.CONTEXT_WINDOW
+        report, model = self.report_with_real_review("PASS")
+        row = report["rows"][0]
+        self.assertEqual((row["coding_status"], row["outcome"]), ("rejected", "invalid"))
+        self.assertEqual(row["why"], "RUN FAILED: the review did not fit the reviewer's context window")
+        self.assertEqual((row["checks"][0]["exit"], row["review_passed"]), (0, False))
+        self.assertEqual(report["outcomes"], {"pass": 0, "fail": 0, "invalid": 1, "timeout": 0, "assisted": 0})
+        self.assertEqual(report["coding_outcomes"]["rejected"], 1)
+        model.assert_not_called()                        # no reviewer started
+        events = [json.loads(line) for line in self.e.h.TRACE_FILE.read_text(encoding="utf-8").splitlines()]
+        self.assertIn(("context_limit", "reviewer", "eval-fixture-medium"),
+                      [(e["event"], e.get("agent"), e["run"]) for e in events])
+
+    def test_reviewer_rejection_is_a_failure_even_in_the_words_of_the_limit(self):
+        limit = ("FAIL\nThe task, the answer and the evidence summary do not fit the reviewer's "
+                 "context window; shorten the task or raise LLM_CONTEXT_WINDOW.")
+        for verdict in ("FAIL\nMissing requirement", limit):
+            with self.subTest(verdict=verdict):
+                report, model = self.report_with_real_review(verdict)
+                row = report["rows"][0]
+                self.assertEqual((row["coding_status"], row["outcome"]), ("rejected", "fail"))
+                self.assertFalse(row["review_passed"])
+                self.assertEqual((report["outcomes"]["fail"], report["outcomes"]["invalid"]), (1, 0))
+                model.assert_called_once()
 
     def test_stopped_implementation_never_runs_gates_or_grader(self):
         with patch.object(self.e.h, "run_agent", return_value="Stopped at the token budget"), \

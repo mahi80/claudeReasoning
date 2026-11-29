@@ -230,9 +230,11 @@ class ReviewEvidenceTests(unittest.TestCase):
         self.assertLessEqual(self.h.prompt_size(messages, []), 16384 - 2048 - 4096)
 
     def test_review_that_cannot_fit_fails_instead_of_aborting_the_run(self):
-        with patch.object(self.h, "call_model", side_effect=AssertionError("must not be called")):
+        with patch.object(self.h, "call_model", side_effect=AssertionError("must not be called")), \
+                patch.object(self.h, "trace") as traced:
             verdict = self.h.review("T" * 20000, "answer", "max")
         self.assertTrue(verdict.startswith("FAIL\nThe task, the answer and the evidence summary do not fit"))
+        traced.assert_called_once_with("context_limit", agent="reviewer")     # what evals count, not the text
 
     def test_failed_flag_covers_commands_that_exited_non_zero(self):
         entry = self.h.evidence_entry
