@@ -887,19 +887,24 @@ def fit_exchange(turns: list[dict], fits: Callable[[list[dict]], bool]) -> list[
                     dict(rest[answers[k]], content=with_note(piece(k, bound), note if n == 0 else ""))
                     for n, k in enumerate(kept)]
 
+            def unread(turn: list[dict]) -> bool:
+                return any(str(m["content"]).startswith(NO_ROOM) for m in turn[1:])
+
             def with_pages(count: int) -> list[dict] | None:
+                # The largest bound at which every kept page shows something and the turn fits. A
+                # bound too small for a page leaves a note in its place, which can be longer than
+                # the page, so such a bound points higher whether or not it fits.
                 kept = evidence[:count]
                 low, high = 0, max(len(rest[answers[k]]["content"].encode("utf-8")) for k in kept) + 1
                 while high - low > 1:
                     middle = (low + high) // 2
-                    if fits(kept_turn(kept, middle)):
+                    turn = kept_turn(kept, middle)
+                    if unread(turn) or fits(turn):
                         low = middle
                     else:
                         high = middle
                 turn = kept_turn(kept, low)
-                if fits(turn) and not any(str(m["content"]).startswith(NO_ROOM) for m in turn[1:]):
-                    return turn
-                return None
+                return turn if not unread(turn) and fits(turn) else None
 
             def with_notes(count: int) -> list[dict] | None:
                 turn = kept_turn(evidence[:count], 0)
@@ -923,20 +928,25 @@ def fit_exchange(turns: list[dict], fits: Callable[[list[dict]], bool]) -> list[
 
 
 def dropped_note(calls: list[dict], dropped: list[int]) -> str:
-    """Name the calls a reviewer turn lost for room: every evidence read by index and offset."""
+    """Name the calls a reviewer turn lost for room: every evidence read by index and offset. A
+    value that is not an integer is named "?", so naming a call never costs more than the call."""
     if not dropped:
         return ""
     reads, lists = [], []
     for k in dropped:
+        tool = calls[k]["function"]["name"]
+        if tool not in EVIDENCE_TOOLS:
+            continue
         try:
             args = json.loads(calls[k]["function"]["arguments"])
-        except ValueError:
+        except (ValueError, RecursionError):
             args = {}
         args = args if isinstance(args, dict) else {}
-        if calls[k]["function"]["name"] == "read_evidence":
-            reads.append(f'{args.get("index")}:{args.get("offset")}')
-        elif calls[k]["function"]["name"] == "list_evidence":
-            lists.append(str(args.get("offset")))
+        index, offset = (str(args[key]) if type(args.get(key)) is int else "?" for key in ("index", "offset"))
+        if tool == "read_evidence":
+            reads.append(f"{index}:{offset}")
+        else:
+            lists.append(offset)
     note = f"{len(dropped)} calls in this turn were dropped for room; call them again separately"
     if reads:
         note += f"; read_evidence at index:offset {', '.join(reads)}"
@@ -1566,7 +1576,9 @@ def _run_agent(task: str, system: str, tool_names: list[str], label: str,
             except BudgetExceeded as err:
                 return (f"ERROR: the run stopped at the {err} during this call; it may not have finished. "
                         "Inspect state before repeating it."), err
-        reads = [i for i, c in enumerate(calls) if c["name"] in EVIDENCE_TOOLS]
+        # Only an agent given the evidence tools runs its reads last; to any other agent such a
+        # call is an unknown tool, run in order with the rest.
+        reads = [i for i, c in enumerate(calls) if c["name"] in EVIDENCE_TOOLS and c["name"] in allowed]
         others = [i for i in range(len(calls)) if i not in reads]
         outcomes: list = [None] * len(calls)
         for group in (others, reads):                 # a reviewer's reads run last, sized to what is left

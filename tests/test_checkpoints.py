@@ -43,6 +43,26 @@ class CheckpointTests(unittest.TestCase):
         self.row = {"agent": "worker", "tool": "read_file", "arguments": '{"path":"fixture.txt"}',
                     "result": "retained 漢字 \" result\n" * 100}
 
+    def test_calls_after_the_one_that_stopped_the_run_are_not_run_and_say_so(self):
+        ran = []
+
+        def execute(call, allowed, seen):
+            ran.append(call["id"])
+            if call["id"] == "w1":
+                raise self.h.BudgetExceeded("time budget")
+            return f"ran {call['id']}"
+        calls = [{"id": f"w{n}", "name": "write_file", "arguments": json.dumps({"path": f"w{n}.txt", "content": "x"})}
+                 for n in range(3)]
+        with patch.object(self.h, "execute", side_effect=execute), patch.object(
+                self.h, "call_model", return_value=self.h.Reply("", calls)):
+            answer = self.h.run_agent(self.task, "fixture", ["write_file"], effort="low")
+        self.assertTrue(answer.startswith("Stopped at the time budget"), answer)
+        self.assertEqual(ran, ["w0", "w1"])                 # one by one: the call after the stop never runs
+        state = json.loads(self.h.checkpoint_file(self.task).read_text(encoding="utf-8"))
+        results = [turn["content"] for turn in state["turns"] if turn["role"] == "tool"]
+        self.assertEqual([results[0], results[2]], ["ran w0", "ERROR: not run: the run had already stopped."])
+        self.assertIn("during this call", results[1])
+
     def save(self):
         self.h.save_checkpoint(self.task, "Retained summary", self.turns)
         return json.loads(self.h.checkpoint_file(self.task).read_text(encoding="utf-8"))
