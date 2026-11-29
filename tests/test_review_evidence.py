@@ -916,6 +916,30 @@ class ReviewEvidenceTests(unittest.TestCase):
         finally:
             self.h.EVIDENCE_PAGE.reset(token)
 
+    def test_reads_are_not_run_once_a_call_before_them_stopped_the_run(self):
+        self.enable_evidence()
+        ran, events = [], []
+
+        def execute(call, allowed, seen):
+            ran.append(call["name"])
+            if call["name"] == "list_dir":
+                raise self.h.BudgetExceeded("time budget")
+            return "listed"
+
+        def model(messages, tools, max_tokens=4096, extras=None):
+            return self.h.Reply("", [
+                {"id": "r", "name": "read_evidence", "arguments": json.dumps({"index": 0, "offset": 0})},
+                {"id": "d", "name": "list_dir", "arguments": json.dumps({"path": "."})}])
+        with patch.object(self.h, "execute", side_effect=execute), patch.object(
+                self.h, "call_model", side_effect=model), patch.object(
+                self.h, "trace", side_effect=lambda event, **data: events.append((event, data))):
+            with self.assertRaises(self.h.BudgetExceeded):
+                self.h.run_agent("review", self.h.REVIEWER_SYSTEM, list(self.h.TOOL_SCOPE.get()), label="reviewer")
+        self.assertEqual(ran, ["list_dir"])                 # the other call ran first, and the read not at all
+        shown = {data["tool"]: data for event, data in events if event == "tool"}
+        self.assertEqual(shown["read_evidence"]["chars"], len("ERROR: not run: the run had already stopped."))
+        self.assertTrue(shown["read_evidence"]["failed"] and shown["list_dir"]["failed"])
+
     def test_the_agent_loop_charges_the_calls_beside_a_read(self):
         self.budget.observations = [{"agent": "worker", "tool": "read_file", "arguments": "{}", "result": "x" * 3000}]
         for n in range(8):

@@ -52,7 +52,7 @@ class CodingTests(unittest.TestCase):
                 self.assertEqual(names, {"read_file", "think"} if "think" in names else {"read_file"})
                 return call("read_file", path="app.py") if not results else h.Reply("add is implemented", [])
             if system.startswith("You are an independent reviewer"):
-                self.assertLessEqual(names, {"read_file", "list_dir", "think"})
+                self.assertLessEqual(names, {"read_file", "list_dir", "think", "list_evidence", "read_evidence"})
                 self.assertIn('"agent": "gate"', messages[1]["content"])
                 return call("read_file", path="app.py") if not results else h.Reply("PASS", [])
             self.assertNotIn("run_shell", names)
