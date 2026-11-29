@@ -873,8 +873,7 @@ class ReviewEvidenceTests(unittest.TestCase):
         finally:
             self.h.EVIDENCE_PAGE.reset(token)
         kept = len(fitted[0]["tool_calls"])
-        self.assertTrue(1 < kept < 120)
-        self.assertFalse(self.shows_one_more(turns, kept, lambda candidate: self.h.prompt_size(candidate, []) <= 12000))
+        self.assertEqual(kept, 43)                          # what 1d58dc2's scan of every length keeps here
         self.assertEqual(fitted_parts[-1], {"part": "evidence only", "kept": kept, "dropped": 120 - kept})
         for call, result in zip(fitted[0]["tool_calls"], fitted[1:], strict=True):
             index, page = json.loads(call["function"]["arguments"])["index"], json.loads(result["content"])
@@ -882,66 +881,43 @@ class ReviewEvidenceTests(unittest.TestCase):
             self.assertTrue(page["content"] and self.h.json_text(self.budget.observations[index]).startswith(page["content"]))
         self.assertLess(len(tries), 300)
 
-    def shows_one_more(self, turns, count, fits):
-        """Whether a run of one more evidence call than the `count` kept could show every page,
-        the other calls named as dropped. Pages only grow with the bound, so the smallest bound at
-        which every page shows something is the one to try."""
-        calls = turns[0]["tool_calls"]
-        evidence = [k for k, c in enumerate(calls) if c["function"]["name"] in self.h.EVIDENCE_TOOLS]
-        if count >= len(evidence):
-            return False
-        kept = evidence[:count + 1]
-        note = self.h.dropped_note(calls, [k for k in range(len(calls)) if k not in kept])
-        for bound in range(max(len(turns[1 + k]["content"].encode("utf-8")) for k in kept) + 1):
-            pieces = []
-            for k in kept:
-                pieces.append(self.h.shorten_result(turns[1 + k]["content"], calls[k]["function"]["name"], bound))
-                if pieces[-1].startswith(self.h.NO_ROOM):
-                    break
-            else:
-                head = dict(turns[0], tool_calls=[calls[k] for k in kept])
-                return fits([self.h.quieter(head)] + [dict(turns[1 + k], content=self.h.with_note(piece, note if n == 0 else ""))
-                                                      for n, (k, piece) in enumerate(zip(kept, pieces))])
-        return False
-
-    def test_a_crowded_turn_of_small_pages_keeps_the_longest_run_that_fits(self):
-        # Pages of a few characters fit in a narrow band of bounds: below it each page becomes a
-        # note to read it again, which is longer than the page.
-        self.budget.observations = [{"agent": "worker", "tool": "write_file", "arguments": json.dumps({"path": "a.py"}),
-                                     "result": f"ok{n % 10}"} for n in range(40)]
-        self.budget.observations.append({"agent": "worker", "tool": "read_file",
-                                         "arguments": json.dumps({"path": "b.py"}), "result": "y" * 142})
+    def test_a_crowded_turn_of_index_calls_shows_pages_not_notes(self):
+        # An index page is longer than the note that replaces it, so a run of notes can fit where a
+        # run of pages cannot. Every result the last resort keeps as a page must be one, not only
+        # the first.
+        self.budget.observations = [{"agent": "worker", "tool": "write_file", "arguments": json.dumps({"path": "a.txt"}),
+                                     "result": "xx"}]
+        self.budget.observations += [{"agent": "worker", "tool": "read_file", "arguments": json.dumps({"path": f"f{n}.txt"}),
+                                      "result": "".join(f"record {n} line {m}\n" for m in range(60))} for n in range(30)]
         self.enable_evidence()
-        calls = [{"id": "f", "type": "function", "function": {"name": "read_file", "arguments": json.dumps({"path": "m.py"})}}]
-        calls += [{"id": f"r{n}", "type": "function",
-                   "function": {"name": "read_evidence", "arguments": json.dumps({"index": n, "offset": 0})}} for n in range(41)]
-        token = self.h.EVIDENCE_PAGE.set((20000, 4000))
+        calls = [{"id": "r", "type": "function",
+                  "function": {"name": "read_evidence", "arguments": json.dumps({"index": 0, "offset": 0})}}]
+        calls += [{"id": f"l{n}", "type": "function",
+                   "function": {"name": "list_evidence", "arguments": json.dumps({"offset": n})}} for n in range(3)]
+        turns = [{"role": "assistant", "content": None, "tool_calls": calls},
+                 {"role": "tool", "tool_call_id": "r", "content": self.h.read_evidence(0, 0)}]
+        turns += [{"role": "tool", "tool_call_id": f"l{n}", "content": self.h.list_evidence(n)} for n in range(3)]
+        parts = []
+        token = self.h.EVIDENCE_PAGE.set((600, 512))
         try:
-            turns = [{"role": "assistant", "content": None, "tool_calls": calls},
-                     {"role": "tool", "tool_call_id": "f", "content": "z" * 3000}]
-            turns += [{"role": "tool", "tool_call_id": f"r{n}", "content": self.h.read_evidence(n, 0)} for n in range(41)]
-            for limit in (9300, 10300, 10900):
-                fits = lambda candidate, limit=limit: self.h.prompt_size(candidate, []) <= limit
-                fitted = self.h.fit_exchange(turns, fits)
-                kept = len(fitted[0]["tool_calls"])
-                with self.subTest(limit=limit, kept=kept):
-                    self.assertTrue(all(json.loads(m["content"])["content"] for m in fitted[1:]))
-                    self.assertFalse(self.shows_one_more(turns, kept, fits))
-                    if limit == 10900:
-                        self.assertEqual(kept, 41)
+            with patch.object(self.h, "trace", side_effect=lambda event, **data: parts.append(data)
+                              if event == "context_fitted" else None):
+                fitted = self.h.fit_exchange(turns, lambda candidate: self.h.prompt_size(candidate, []) <= 760)
         finally:
             self.h.EVIDENCE_PAGE.reset(token)
+        self.assertEqual(parts[-1]["part"], "evidence only")
+        self.assertTrue(all(m["content"].startswith("{") for m in fitted[1:]), [m["content"][:60] for m in fitted[1:]])
 
     def test_a_dropped_read_is_named_by_integers_only(self):
         calls = [{"id": f"r{n}", "type": "function", "function": {"name": "read_evidence", "arguments": arguments}}
                  for n, arguments in enumerate([json.dumps({"index": [0] * 300, "offset": 0}),
                                                 json.dumps({"index": 1e15, "offset": True}),
-                                                json.dumps({"index": 4, "offset": 7}), "[" * 20000])]
+                                                json.dumps({"index": 4, "offset": 7}), "[" * 20000, "[4, 7]"])]
         calls.append({"id": "l", "type": "function", "function": {"name": "list_evidence", "arguments": '{"offset": "1"}'}})
         calls.append({"id": "x", "type": "function", "function": {"name": "mystery", "arguments": "[" * 20000}})
         note = self.h.dropped_note(calls, list(range(len(calls))))
-        self.assertEqual(note, "6 calls in this turn were dropped for room; call them again separately; "
-                               "read_evidence at index:offset ?:0, ?:?, 4:7, ?:?; list_evidence at offset ?")
+        self.assertEqual(note, "7 calls in this turn were dropped for room; call them again separately; "
+                               "read_evidence at index:offset ?:0, ?:?, 4:7, ?:?, ?:?; list_evidence at offset ?")
 
     def test_a_crowded_evidence_turn_shows_pages_before_notes(self):
         self.budget.observations = [{"agent": "worker", "tool": "read_file", "arguments": json.dumps({"path": f"f{n}.txt"}),

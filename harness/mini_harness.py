@@ -887,31 +887,32 @@ def fit_exchange(turns: list[dict], fits: Callable[[list[dict]], bool]) -> list[
                     dict(rest[answers[k]], content=with_note(piece(k, bound), note if n == 0 else ""))
                     for n, k in enumerate(kept)]
 
-            def unread(turn: list[dict]) -> bool:
-                return any(str(m["content"]).startswith(NO_ROOM) for m in turn[1:])
-
             def with_pages(count: int) -> list[dict] | None:
-                # The largest bound at which every kept page shows something and the turn fits. A
-                # bound too small for a page leaves a note in its place, which can be longer than
-                # the page, so such a bound points higher whether or not it fits.
+                # The largest bound at which the turn fits. Just above the size of a one-character
+                # page, a few bounds can fit again, because there a page is shorter than the note
+                # that replaces it. The search does not try to reach them: pages of a few characters
+                # with nothing dropped leave the reviewer no note, so it resends the same crowded
+                # turn, while a shorter run names the calls it drops.
                 kept = evidence[:count]
                 low, high = 0, max(len(rest[answers[k]]["content"].encode("utf-8")) for k in kept) + 1
                 while high - low > 1:
                     middle = (low + high) // 2
-                    turn = kept_turn(kept, middle)
-                    if unread(turn) or fits(turn):
+                    if fits(kept_turn(kept, middle)):
                         low = middle
                     else:
                         high = middle
                 turn = kept_turn(kept, low)
-                return turn if not unread(turn) and fits(turn) else None
+                if fits(turn) and not any(str(m["content"]).startswith(NO_ROOM) for m in turn[1:]):
+                    return turn
+                return None
 
             def with_notes(count: int) -> list[dict] | None:
                 turn = kept_turn(evidence[:count], 0)
                 return turn if fits(turn) else None
 
             # Pages first, then notes. Dropping a call frees its call and result, more than naming
-            # it costs, so a shorter run fits whenever a longer one does: bisect for the longest.
+            # it costs, so at any bound a shorter run fits whenever a longer one does: bisect for
+            # the longest.
             for attempt, part in ((with_pages, "evidence only"), (with_notes, "evidence notes")):
                 best, low, high = None, 0, len(evidence) + 1
                 while high - low > 1:
