@@ -821,14 +821,23 @@ def cut_to_fit(cut: Callable[[int], list[dict]], evidence: list[tuple[int, str]]
     and what it was before the cut.
 
     Without the note a turn grows with its bound, so bisect for the largest bound at which it fits,
-    as the search did before the note. (Just above the size of a page showing one character, a few
-    bounds can fit again, where a page is shorter than the note that would say it had no room; the
-    search does not try to reach them.) No larger bound fits with the note either, since it only
-    adds bytes. If the note applies there and the turn no longer fits, the note applies at every
-    smaller bound that still cuts a page short, as pages show less there. Across the bounds that
-    cut each evidence result alike (whole, to a shorter page, or to neither) the turn grows with
-    the bound again, but one bound lower can cut one more page short, and the note then names it
-    too. So take those stretches from the top, and bisect the first whose smallest bound fits."""
+    as the search did before the note. No larger bound fits with the note either, since it only
+    adds bytes. If the note applies there and the turn no longer fits, take the smaller bounds from
+    the top, in stretches that cut each evidence result alike: whole, to a shorter page, or to
+    neither. Across a stretch the turn grows with the bound, and the note, once it applies, applies
+    at every smaller bound of it: pages show less there, and what the calls beyond three are charged
+    falls no faster. One bound below a stretch can cut more pages short. The note then names them
+    too, or, where whole pages that ended their records lost their last character, may no longer
+    apply. So at each stretch try the top bound for a turn the note leaves as it is, and bisect the
+    first stretch whose smallest bound fits.
+
+    The search does not chase three exceptions, where it can end lower than the largest bound that
+    fits, or find none; what it returns always fits. Just above the smallest size a page can be cut
+    to (as a rule that of one character), a turn can fit though it does not just below, where a
+    longer note that the page had no room takes its place. A result clipped around a marker can
+    cost a byte more than it did whole, as the request escapes the marker's newlines. And an
+    evidence error over 200 bytes is clipped with the bound, so what the calls are charged can fall
+    faster than the pages show less."""
     def noted(bound: int) -> list[dict]:
         return with_shortened(cut(bound), evidence)
 
@@ -851,6 +860,12 @@ def cut_to_fit(cut: Callable[[int], list[dict]], evidence: list[tuple[int, str]]
         return bound, turn
     top = bound                                       # here the note applies and the turn did fit without it
     while top > 0:
+        # Cutting a page that ended its record turns its next_offset from null into a number, which
+        # can free more of its own fields than of evidence: then the note no longer applies one
+        # bound lower, and that turn fits as it did without the note. (A turn of no-room notes
+        # carries no note either, and may not fit.)
+        if with_shortened(turn := cut(top - 1), evidence) is turn and fits(turn):
+            return top - 1, turn
         alike, other, here = top - 1, -1, kinds(top - 1)
         while alike - other > 1:                      # the smallest bound that cuts like top - 1
             middle = (alike + other) // 2
@@ -950,10 +965,9 @@ def fit_exchange(turns: list[dict], fits: Callable[[list[dict]], bool]) -> list[
                     for n, k in enumerate(kept)]
 
             def with_pages(count: int) -> list[dict] | None:
-                # The largest bound at which the turn fits (see cut_to_fit). The search does not try
-                # to reach the few bounds just above the size of a one-character page that fit
-                # again: a shorter run that names the calls it drops shows longer pages than one cut
-                # to a few characters a page.
+                # The largest bound at which the turn fits (see cut_to_fit). The search does not chase
+                # the bounds just above the smallest size a page can be cut to, where it is shorter
+                # than the note that would say it had no room.
                 kept = evidence[:count]
                 high = max(len(rest[answers[k]]["content"].encode("utf-8")) for k in kept) + 1
                 # Naming the dropped calls already says to send fewer; a turn that keeps every call
@@ -1067,8 +1081,10 @@ def with_shortened(turn: list[dict], evidence: list[tuple[int, str]]) -> list[di
     then fewer calls show more; a note on a turn cut less makes an obedient reviewer slower, not
     faster. A call beyond three costs its call and result envelope, and what its result costs
     besides the evidence it shows, such as a page's index and offsets: fewer calls free that too,
-    so each call beyond three is charged the mean over this turn's results. `evidence` holds the
-    position of each evidence result in the turn and its content before it was shortened."""
+    so each call beyond three is charged the mean over this turn's results. (That is more than most
+    calls free: both counts hold the quotes around a result, two bytes a call, and page_overhead
+    counts a 64-character id and long arguments.) `evidence` holds the position of each evidence
+    result in the turn and its content before it was shortened."""
     if EVIDENCE_PAGE.get() is None or len(evidence) <= 3:
         return turn
     pages = [(at, page) for at, before in evidence
