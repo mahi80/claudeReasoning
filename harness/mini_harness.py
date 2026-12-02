@@ -813,6 +813,58 @@ def shorten_result(content: str, tool: str | None, bound: int) -> str:
     return shown(low) if low else retry               # an empty page would stall the cursor
 
 
+def cut_to_fit(cut: Callable[[int], list[dict]], evidence: list[tuple[int, str]], high: int,
+               fits: Callable[[list[dict]], bool]) -> tuple[int, list[dict]] | None:
+    """The largest bound below `high` at which a turn cut to it fits once with_shortened has
+    added its note, with that turn; None if it fits at none. cut(bound) cuts the turn without the
+    note, and `evidence` is what with_shortened takes: where each evidence result sits in the turn
+    and what it was before the cut.
+
+    Without the note a turn grows with its bound, so bisect for the largest bound at which it fits,
+    as the search did before the note. (Just above the size of a page showing one character, a few
+    bounds can fit again, where a page is shorter than the note that would say it had no room; the
+    search does not try to reach them.) No larger bound fits with the note either, since it only
+    adds bytes. If the note applies there and the turn no longer fits, the note applies at every
+    smaller bound that still cuts a page short, as pages show less there. Across the bounds that
+    cut each evidence result alike (whole, to a shorter page, or to neither) the turn grows with
+    the bound again, but one bound lower can cut one more page short, and the note then names it
+    too. So take those stretches from the top, and bisect the first whose smallest bound fits."""
+    def noted(bound: int) -> list[dict]:
+        return with_shortened(cut(bound), evidence)
+
+    def largest(turn: Callable[[int], list[dict]], low: int, high: int) -> int:
+        while high - low > 1:                         # the turn fits at low, if anywhere, and not at high
+            middle = (low + high) // 2
+            if fits(turn(middle)):
+                low = middle
+            else:
+                high = middle
+        return low
+
+    def kinds(bound: int) -> list[int]:
+        turn = cut(bound)
+        return [0 if turn[at]["content"] == before else 1 if shortened_page(before, turn[at]["content"]) is not None
+                else 2 for at, before in evidence]
+
+    bound = largest(cut, 0, high)
+    if fits(turn := noted(bound)):
+        return bound, turn
+    top = bound                                       # here the note applies and the turn did fit without it
+    while top > 0:
+        alike, other, here = top - 1, -1, kinds(top - 1)
+        while alike - other > 1:                      # the smallest bound that cuts like top - 1
+            middle = (alike + other) // 2
+            if kinds(middle) == here:
+                alike = middle
+            else:
+                other = middle
+        if fits(noted(alike)):
+            bound = largest(noted, alike, top)
+            return bound, noted(bound)
+        top = alike
+    return None
+
+
 def fit_exchange(turns: list[dict], fits: Callable[[list[dict]], bool]) -> list[dict] | None:
     """The newest exchange (turns[0] is its assistant turn) shortened to fit instead of folded
     into a summary before the model has seen its results: first the reasoning kept with its
@@ -840,31 +892,25 @@ def fit_exchange(turns: list[dict], fits: Callable[[list[dict]], bool]) -> list[
 
     def cut(speaker: dict, bound: int) -> list[dict]:
         # Evidence pages lose their end, so they may go below the floor other results keep.
-        turn, evidence = [speaker], []
+        turn = [speaker]
         for i, m in enumerate(rest):
             if i in results:
                 tool = names.get(i)
-                if tool in EVIDENCE_TOOLS:
-                    evidence.append((len(turn), m["content"]))
                 m = dict(m, content=shorten_result(
                     m["content"], tool, bound if tool in EVIDENCE_TOOLS else max(bound, 200)))
             turn.append(m)
-        return with_shortened(turn, evidence)
+        return turn
+    originals = [(i + 1, rest[i]["content"]) for i in results if names.get(i) in EVIDENCE_TOOLS]
 
     def shortened(speaker: dict) -> list[dict] | None:
         if fits([speaker] + rest):                    # shorter words may be all it takes
             return [speaker] + rest
-        low, high = 0, max((len(rest[i]["content"].encode("utf-8")) for i in results), default=0)
-        while high - low > 1:                         # the largest bound at which every result fits
-            middle = (low + high) // 2
-            if fits(cut(speaker, middle)):
-                low = middle
-            else:
-                high = middle
-        if not fits(cut(speaker, low)):
+        high = max((len(rest[i]["content"].encode("utf-8")) for i in results), default=0)
+        fitted = cut_to_fit(lambda bound: cut(speaker, bound), originals, high, fits)
+        if fitted is None:
             return None
-        trace("context_fitted", part="results", bound=low)
-        return cut(speaker, low)
+        trace("context_fitted", part="results", bound=fitted[0])
+        return fitted[1]
 
     # Shorten the results; if a page then had no room at all, shorten the turn's own words instead.
     loud = shortened(head)
@@ -899,34 +945,28 @@ def fit_exchange(turns: list[dict], fits: Callable[[list[dict]], bool]) -> list[
             def kept_turn(kept: list[int], bound: int) -> list[dict]:
                 keep = set(kept)
                 note = dropped_note(calls, [k for k in range(len(calls)) if k not in keep])
-                turn = [dict(speaker, tool_calls=[speaker["tool_calls"][k] for k in kept])] + [
+                return [dict(speaker, tool_calls=[speaker["tool_calls"][k] for k in kept])] + [
                     dict(rest[answers[k]], content=with_note(piece(k, bound), note if n == 0 else ""))
                     for n, k in enumerate(kept)]
-                # Naming the dropped calls already says to send fewer; a turn that keeps every call
-                # may name the pages it shortened instead.
-                return turn if note else with_shortened(
-                    turn, [(n + 1, rest[answers[k]]["content"]) for n, k in enumerate(kept)])
 
             def with_pages(count: int) -> list[dict] | None:
-                # The largest bound at which the turn fits. Just above the size of a one-character
-                # page, a few bounds can fit again, because there a page is shorter than the note
-                # that replaces it. The search does not try to reach them: a shorter run that names
-                # the calls it drops shows longer pages than one cut to a few characters a page.
+                # The largest bound at which the turn fits (see cut_to_fit). The search does not try
+                # to reach the few bounds just above the size of a one-character page that fit
+                # again: a shorter run that names the calls it drops shows longer pages than one cut
+                # to a few characters a page.
                 kept = evidence[:count]
-                low, high = 0, max(len(rest[answers[k]]["content"].encode("utf-8")) for k in kept) + 1
-                while high - low > 1:
-                    middle = (low + high) // 2
-                    if fits(kept_turn(kept, middle)):
-                        low = middle
-                    else:
-                        high = middle
-                turn = kept_turn(kept, low)
-                if fits(turn) and not any(str(m["content"]).startswith(NO_ROOM) for m in turn[1:]):
-                    return turn
+                high = max(len(rest[answers[k]]["content"].encode("utf-8")) for k in kept) + 1
+                # Naming the dropped calls already says to send fewer; a turn that keeps every call
+                # may name the pages it shortened instead.
+                nameable = [] if len(kept) < len(calls) else [(n + 1, rest[answers[k]]["content"])
+                                                              for n, k in enumerate(kept)]
+                fitted = cut_to_fit(lambda bound: kept_turn(kept, bound), nameable, high, fits)
+                if fitted is not None and not any(str(m["content"]).startswith(NO_ROOM) for m in fitted[1][1:]):
+                    return fitted[1]
                 return None
 
             def with_notes(count: int) -> list[dict] | None:
-                turn = kept_turn(evidence[:count], 0)
+                turn = kept_turn(evidence[:count], 0)        # no page is cut to a shorter one to name
                 return turn if fits(turn) else None
 
             # Pages first, then notes. Dropping a call frees its call and result, more than naming

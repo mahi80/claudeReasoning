@@ -3,6 +3,7 @@ from __future__ import annotations
 import importlib
 import json
 import os
+import random
 import re
 import sys
 import tempfile
@@ -1360,6 +1361,176 @@ class ReviewEvidenceTests(unittest.TestCase):
         self.assertEqual(page.pop("shortened", None), "1 page in this turn was shortened for room; read on from its "
                          f"next_offset with fewer calls beside it; read_evidence at index:offset 0:{page['next_offset']}")
         self.assertLess(page["next_offset"], json.loads(results[0])["next_offset"])
+
+    def test_a_crowded_turn_that_fits_without_the_note_is_not_cut_below_where_it_fits(self):
+        # The note costs bytes, so a crowded turn can fit at a bound at which its pages show enough
+        # to go without the note and not at the bounds just below, where they show less and carry
+        # it. Here bound 252 fits exactly with no note, 234 to 251 carry the note and do not fit,
+        # and 233 fits with it. A search that took every smaller bound to fit when one did ended at
+        # 233: less evidence, and a note the rule does not give the turn that fits.
+        messages, parts = self.cut_turn(12, 5846)
+        pages, notes = self.shortened_notes(messages)
+        self.assertEqual(parts[-1], {"part": "results", "bound": 252})
+        self.assertEqual(notes, [])
+        self.assertEqual(sum(len(page["content"]) for page in pages), 1738)
+        originals = [self.h.read_evidence(n, 0) for n in range(12)]            # the pages cut_turn read
+
+        def cut_to(bound):                                                      # the request's size, and the note
+            plain, noted = self.turn_cut_to(originals, bound)
+            return self.h.prompt_size(self.h.build_messages("system", "task", "", noted, ""), []), noted != plain
+        self.assertEqual(cut_to(252), (5846, False))
+        self.assertEqual({noted and size > 5846 for size, noted in map(cut_to, range(234, 252))}, {True})
+        size, noted = cut_to(233)
+        self.assertTrue(noted and size <= 5846, (size, noted))
+
+    def test_a_crowded_turn_that_fits_a_character_a_page_is_not_cut_to_no_room_notes(self):
+        # Without the note the turn fits up to bound 94. With it, it fits at bound 81, each of the
+        # 12 pages showing one character and the note naming them; at 82 to 93 it does not. At 80
+        # two pages have no room and ten show a character, which with the note does not fit; from
+        # 79 down every read is a note saying it had no room, which fits again. A search that took
+        # every smaller bound to fit when one did ended at 79: twelve no-room notes and no evidence.
+        messages, parts = self.cut_turn(12, 3406)
+        pages, notes = self.shortened_notes(messages)
+        self.assertEqual(parts[-1], {"part": "results", "bound": 81})
+        self.assertEqual([len(page["content"]) for page in pages], [1] * 12)
+        self.assertEqual([n for n, _ in notes], [0])
+        self.assertTrue(notes[0][1].startswith("12 pages in this turn were shortened for room"), notes)
+        originals = [self.h.read_evidence(n, 0) for n in range(12)]            # the pages cut_turn read
+
+        def cut_to(bound):                    # request sizes without and with the note, the note, no-room notes
+            plain, noted = self.turn_cut_to(originals, bound)
+            sizes = [self.h.prompt_size(self.h.build_messages("system", "task", "", turn, ""), []) for turn in (plain, noted)]
+            return *sizes, noted != plain, sum(m["content"].startswith(self.h.NO_ROOM) for m in noted[1:])
+        self.assertTrue(cut_to(94)[0] <= 3406 < cut_to(95)[0])
+        self.assertEqual({noted and size > 3406 for _, size, noted, _ in map(cut_to, range(82, 95))}, {True})
+        self.assertEqual(cut_to(80)[2:], (True, 2))
+        self.assertGreater(cut_to(80)[1], 3406)
+        self.assertEqual(cut_to(79)[1:], (3406, False, 12))
+
+    def test_a_crowded_turn_keeps_a_small_page_whole_where_cutting_it_would_add_it_to_the_note(self):
+        # Two reads near the end of their records, with pages of 126 and 135 bytes, and four long
+        # reads. At bound 135 both small pages are shown whole and the turn fits, its note naming
+        # the four long pages. At 134 the second small page is cut too, and its name in the note
+        # costs more than the bound saves, so the turn does not fit; from 133 down it fits again. A
+        # search that took the bounds from 126 up to cut every page alike ended at 133.
+        self.budget.observations = [{"agent": "worker", "tool": "read_file", "arguments": "{}", "result": "y" * (1500 + 7 * n)}
+                                    for n in range(2)]
+        self.budget.observations += [{"agent": "worker", "tool": "read_file", "arguments": "{}", "result": "x" * 3000}
+                                     for n in range(4)]
+        self.enable_evidence()
+        texts = [self.h.json_text(row) for row in self.budget.observations]
+        calls = [("read_evidence", {"index": n, "offset": len(texts[n]) - 40 - 9 * n}) for n in range(2)]
+        calls += [("read_evidence", {"index": n, "offset": 0}) for n in range(2, 6)]
+        messages, parts, results = self.fitted_turn(calls, 2236)
+        sent = [m["content"] for m in messages[3:]]
+        self.assertEqual(parts[-1], {"part": "results", "bound": 135})
+        self.assertEqual([len(result.encode("utf-8")) for result in results[:2]], [126, 135])
+        self.assertEqual(sent[:2], results[:2])                                  # the small pages, whole
+        pages = [json.loads(text) for text in sent[2:]]
+        self.assertEqual(pages[0].pop("shortened"), "4 pages in this turn were shortened for room; read on from their "
+                         "next_offset with fewer calls beside them; read_evidence at index:offset "
+                         + ", ".join(f"{page['index']}:{page['next_offset']}" for page in pages))
+
+        def size(bound):                                                        # the request's size, noted
+            turn = [messages[2]] + [dict(m, content=self.h.shorten_result(result, "read_evidence", bound))
+                                    for m, result in zip(messages[3:], results)]
+            token = self.h.EVIDENCE_PAGE.set((600, 512))
+            try:
+                noted = self.h.with_shortened(turn, [(n + 1, result) for n, result in enumerate(results)])
+            finally:
+                self.h.EVIDENCE_PAGE.reset(token)
+            return self.h.prompt_size(self.h.build_messages("system", "task", "", noted, ""), [])
+        self.assertEqual([size(bound) <= 2236 for bound in (136, 135, 134, 133)], [False, True, False, True])
+
+    def largest_noted_bound(self, cut, originals, high, fits):
+        """The bound a crowded turn should end on: the largest at which it fits once with_shortened
+        has noted it, at or below the bound at which it fits without the note, bisected as the search
+        did before the note (without it the turn grows with the bound, and the note only adds
+        bytes); None if there is none. cut(bound) cuts the turn without the note, and `originals` is
+        with_shortened's evidence."""
+        low, top = 0, high
+        while top - low > 1:
+            middle = (low + top) // 2
+            low, top = (middle, top) if fits(cut(middle)) else (low, middle)
+        return next((bound for bound in range(low, -1, -1) if fits(self.h.with_shortened(cut(bound), originals))), None)
+
+    def test_crowded_turns_end_on_the_largest_bound_at_which_they_fit_with_their_note(self):
+        # Random crowded reviewer turns of reads (some of small records, or near their record's
+        # end), index pages and directory listings, each fitted to a room near the bound below which
+        # its pages show less than its calls beyond three cost. The results stage, and a last resort
+        # that keeps every read, end on the bound largest_noted_bound gives, and nothing else.
+        h, rnd = self.h, random.Random(18)
+        texts = [lambda n: f"wrote {n * 7} characters", lambda n: "é" * rnd.randrange(60, 900),
+                 lambda n: "".join(f"record {n} line {m}\n" for m in range(rnd.randrange(8, 90))),
+                 lambda n: "".join(f'"key {m}": "a\\\\b {n}"\n' for m in range(rnd.randrange(8, 70)))]
+        self.budget.observations = [{"agent": "worker", "tool": "read_file", "arguments": json.dumps({"path": f"f{n}.txt"}),
+                                     "result": texts[n % 4](n)} for n in range(32)]
+        self.enable_evidence()
+        records = [h.json_text(row) for row in self.budget.observations]
+        cases = Counter()
+        for case in range(48):
+            last_resort = case % 2 == 1
+            calls = [("read_evidence", {"index": (index := rnd.randrange(32)),
+                                        "offset": rnd.choice([0, 0, rnd.randrange(len(records[index])),
+                                                              max(0, len(records[index]) - rnd.randrange(1, 200))])})
+                     for _ in range(rnd.randrange(4, 13))]
+            calls += [("list_evidence", {"offset": rnd.randrange(32)}) for _ in range(rnd.choice([0, 0, 1, 2]))]
+            calls += [] if last_resort else [("list_dir", {"path": f"d{n}"}) for n in range(rnd.choice([0, 0, 1, 2]))]
+            results = [getattr(h, name)(**arguments) if name in h.EVIDENCE_TOOLS else "entry\n" * rnd.randrange(1, 120)
+                       for name, arguments in calls]
+            turns = [{"role": "assistant", "content": None, "tool_calls": [
+                {"id": f"c{n}", "type": "function", "function": {"name": name, "arguments": json.dumps(arguments)}}
+                for n, (name, arguments) in enumerate(calls)]}]
+            turns += [{"role": "tool", "tool_call_id": f"c{n}", "content": result} for n, result in enumerate(results)]
+
+            cuts = {}
+
+            def cut(bound, turns=turns, calls=calls, cuts=cuts):   # the turn as fit_exchange cuts it
+                if bound not in cuts:
+                    cuts[bound] = [turns[0]] + [dict(m, content=h.shorten_result(
+                        m["content"], name, bound if name in h.EVIDENCE_TOOLS else max(bound, 200)))
+                        for m, (name, _) in zip(turns[1:], calls)]
+                return cuts[bound]
+            originals = [(n + 1, result) for n, ((name, _), result) in enumerate(zip(calls, results)) if name in h.EVIDENCE_TOOLS]
+            high = max(len(result.encode("utf-8")) for result in results) + last_resort
+            token = h.EVIDENCE_PAGE.set((600, 512))
+            try:
+                threshold = h.page_overhead(len(originals)) - h.page_overhead(3)
+                low, top = 0, high                                    # the bound from which no note applies
+                while top - low > 1:
+                    middle = (low + top) // 2
+                    cost = sum(h.evidence_cost(cut(middle)[at]["content"]) for at, _ in originals)
+                    low, top = (low, middle) if cost >= threshold else (middle, top)
+                bound = min(max(top + rnd.randrange(-30, 30), 1), high - 1)
+                room = h.prompt_size(cut(bound), []) + rnd.randrange(3 * len(calls))
+                started, parts, real_note = [], [], h.dropped_note
+
+                def dropped_note(*args):                               # called once the last resort builds a turn
+                    started.append(True)
+                    return real_note(*args)
+
+                def fits(candidate, room=room):
+                    return h.prompt_size(candidate, []) <= room
+                with patch.object(h, "dropped_note", side_effect=dropped_note), patch.object(
+                        h, "trace", side_effect=lambda event, **data: parts.append(data) if event == "context_fitted" else None):
+                    fitted = h.fit_exchange(turns, (lambda c: bool(started) and fits(c)) if last_resort else fits)
+                best = self.largest_noted_bound(cut, originals, high, fits)
+                expected = None if best is None else h.with_shortened(cut(best), originals)
+            finally:
+                h.EVIDENCE_PAGE.reset(token)
+            with self.subTest(case=case, last_resort=last_resort, room=room, best=best):
+                if last_resort and expected is not None and not any(m["content"].startswith(h.NO_ROOM) for m in expected[1:]):
+                    self.assertEqual(parts, [{"part": "evidence only", "kept": len(calls), "dropped": 0}])
+                    self.assertEqual(fitted, expected)
+                elif last_resort:                                         # with pages, the last resort keeps fewer reads
+                    self.assertNotEqual(parts[-1:], [{"part": "evidence only", "kept": len(calls), "dropped": 0}])
+                elif best is not None:
+                    self.assertEqual(parts[-1], {"part": "results", "bound": best})
+                    self.assertEqual(fitted, expected)
+                else:
+                    self.assertNotIn("results", [part["part"] for part in parts])
+                cases[last_resort, expected is not None and expected != cut(best)] += 1
+        self.assertTrue(len(cases) == 4 and min(cases.values()) >= 4, cases)    # each stage ends noted, and not
 
     def test_a_lone_index_entry_too_large_is_listed_narrower(self):
         self.budget.observations = [{"agent": "worker", "tool": "write_file",
