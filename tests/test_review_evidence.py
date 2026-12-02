@@ -1224,6 +1224,23 @@ class ReviewEvidenceTests(unittest.TestCase):
         return (self.h.prompt_size(shown, []) - self.h.prompt_size(empty, []), utf8(shown) - utf8(empty),
                 sum(len(a["content"]) - len(b["content"]) for a, b in zip(shown, empty) if a["role"] == "tool"))
 
+    def extra_calls_cost(self, turn):
+        """What a crowded turn's calls beyond three cost the request: their calls and result
+        envelopes, and for each the mean over the turn's results of what a result costs besides the
+        evidence it shows (a page with no text or entries, or a whole note), quoted as the request
+        carries it. Fewer calls would free all of that."""
+        fields = 0
+        for m in turn[1:]:
+            page = json.loads(m["content"]) if m["content"].startswith("{") else None
+            if isinstance(page, dict) and ("content" in page or "items" in page):
+                page = {key: value for key, value in page.items() if key != "shortened"}
+                empty = dict(page, content="") if "content" in page else dict(page, items=[])
+                fields += len(json.dumps(self.h.json_text(empty)))
+            else:
+                fields += len(json.dumps(m["content"]))
+        calls = len(turn) - 1
+        return self.h.page_overhead(calls) - self.h.page_overhead(3) + fields * (calls - 3) // calls
+
     def small_then_long_pages(self, small, long):
         """The pages of `small` small records and then `long` records whose results are 3000 plain
         characters, each read whole from offset 0."""
@@ -1251,23 +1268,24 @@ class ReviewEvidenceTests(unittest.TestCase):
 
     def test_a_crowded_turn_is_noted_only_while_its_pages_show_less_than_its_extra_calls_cost(self):
         # Fewer calls show more only when the evidence a crowded turn's pages show costs the request
-        # less than its calls beyond three do, both counted in request bytes. The request escapes
-        # an accented character as six bytes, not its one character or two bytes of UTF-8: counted
-        # in characters, six reads of non-ASCII records that already showed more than their extra
-        # calls cost got the note, and an obedient reviewer slowed down.
-        threshold = self.h.page_overhead(6) - self.h.page_overhead(3)
+        # less than its calls beyond three do, both counted in request bytes (extra_calls_cost:
+        # calls, envelopes and each page's own fields). The request escapes an accented character
+        # as six bytes, not its one character or two bytes of UTF-8: counted in characters, six
+        # reads of non-ASCII records that already showed more than their extra calls cost got the
+        # note, and an obedient reviewer slowed down.
         reads = [("read_evidence", {"index": n, "offset": 0}) for n in range(6)]
         with self.subTest("non-ASCII pages that show more than the extra calls cost, in fewer characters or UTF-8 bytes"):
             self.budget.observations = [{"agent": "worker", "tool": "read_file", "arguments": "{}", "result": "é" * 600}
                                         for n in range(6)]
             self.enable_evidence()
-            messages, parts, _ = self.fitted_turn(reads, 2780)
+            messages, parts, _ = self.fitted_turn(reads, 2850)
             shown, notes = self.shortened_notes(messages)
             self.assertEqual((parts[-1]["part"], len(shown)), ("results", 6))
             self.assertTrue(all(page["next_offset"] == len(page["content"]) for page in shown))   # every page was cut
             self.assertFalse(any(page["content"].isascii() for page in shown))       # and shows accented text
             self.assertEqual(notes, [])
             cost, utf8, characters = self.evidence_shown(messages[2:])
+            threshold = self.extra_calls_cost(messages[2:])
             self.assertTrue(max(characters, utf8) < threshold <= cost, (characters, utf8, threshold, cost))
         with self.subTest("pages that show one byte less than the extra calls cost, or as much"):
             # No fitted turn carries the note this close to the threshold: one bound more shows a
@@ -1276,18 +1294,22 @@ class ReviewEvidenceTests(unittest.TestCase):
             # records are shown whole, and the sixth, in plain text, shows at most a byte more for
             # each bound more.
             pages = self.small_then_long_pages(5, 1)
+
+            def shown_and_extra(bound):
+                turn = self.turn_cut_to(pages, bound)[0]
+                return self.evidence_shown(turn)[0], self.extra_calls_cost(turn)
             low, high = 0, max(len(page.encode("utf-8")) for page in pages)
             while high - low > 1:                     # the largest bound whose pages cost less than the calls
                 middle = (low + high) // 2
-                cost = self.evidence_shown(self.turn_cut_to(pages, middle)[0])[0]
+                cost, threshold = shown_and_extra(middle)
                 low, high = (middle, high) if cost < threshold else (low, middle)
             under, noted = self.turn_cut_to(pages, low)       # a byte less than the calls cost: noted
             self.assertEqual([m["content"] == page for m, page in zip(under[1:], pages)], [True] * 5 + [False])
-            self.assertEqual(self.evidence_shown(under)[0], threshold - 1)
+            self.assertEqual(self.evidence_shown(under)[0], self.extra_calls_cost(under) - 1)
             self.assertEqual(sum("shortened" in json.loads(m["content"]) for m in noted[1:]), 1)
             over, noted = self.turn_cut_to(pages, high)       # one bound more: still cut, showing as much as the calls cost
             self.assertNotEqual(over[6]["content"], pages[5])
-            self.assertEqual(self.evidence_shown(over)[0], threshold)
+            self.assertEqual(self.evidence_shown(over)[0], self.extra_calls_cost(over))
             self.assertFalse(any("shortened" in json.loads(m["content"]) for m in noted[1:]), noted[6]["content"])
 
     def test_a_crowded_turn_carries_its_note_on_the_first_page_it_cut_not_on_a_page_shown_whole(self):
@@ -1298,8 +1320,7 @@ class ReviewEvidenceTests(unittest.TestCase):
         bound = max(len(page.encode("utf-8")) for page in pages[:5])           # the small pages just whole
         turn, noted = self.turn_cut_to(pages, bound)
         self.assertEqual([m["content"] == page for m, page in zip(turn[1:], pages)], [True] * 5 + [False] * 3)
-        threshold = self.h.page_overhead(len(pages)) - self.h.page_overhead(3)
-        self.assertLess(self.evidence_shown(turn)[0], threshold)                 # so the turn is noted
+        self.assertLess(self.evidence_shown(turn)[0], self.extra_calls_cost(turn))   # so the turn is noted
         self.assertEqual([n for n, m in enumerate(noted[1:]) if "shortened" in json.loads(m["content"])], [5])
 
     def test_a_crowded_turn_names_each_cut_index_page_where_it_goes_on_and_not_a_page_shown_whole(self):
@@ -1365,23 +1386,23 @@ class ReviewEvidenceTests(unittest.TestCase):
     def test_a_crowded_turn_that_fits_without_the_note_is_not_cut_below_where_it_fits(self):
         # The note costs bytes, so a crowded turn can fit at a bound at which its pages show enough
         # to go without the note and not at the bounds just below, where they show less and carry
-        # it. Here bound 252 fits exactly with no note, 234 to 251 carry the note and do not fit,
-        # and 233 fits with it. A search that took every smaller bound to fit when one did ended at
-        # 233: less evidence, and a note the rule does not give the turn that fits.
-        messages, parts = self.cut_turn(12, 5846)
+        # it. Here bound 317 fits exactly with no note, 299 to 316 carry the note and do not fit,
+        # and 298 fits with it. A search that took every smaller bound to fit when one did ended at
+        # 298: less evidence, and a note the rule does not give the turn that fits.
+        messages, parts = self.cut_turn(12, 6704)
         pages, notes = self.shortened_notes(messages)
-        self.assertEqual(parts[-1], {"part": "results", "bound": 252})
+        self.assertEqual(parts[-1], {"part": "results", "bound": 317})
         self.assertEqual(notes, [])
-        self.assertEqual(sum(len(page["content"]) for page in pages), 1738)
+        self.assertEqual(sum(len(page["content"]) for page in pages), 2482)
         originals = [self.h.read_evidence(n, 0) for n in range(12)]            # the pages cut_turn read
 
         def cut_to(bound):                                                      # the request's size, and the note
             plain, noted = self.turn_cut_to(originals, bound)
             return self.h.prompt_size(self.h.build_messages("system", "task", "", noted, ""), []), noted != plain
-        self.assertEqual(cut_to(252), (5846, False))
-        self.assertEqual({noted and size > 5846 for size, noted in map(cut_to, range(234, 252))}, {True})
-        size, noted = cut_to(233)
-        self.assertTrue(noted and size <= 5846, (size, noted))
+        self.assertEqual(cut_to(317), (6704, False))
+        self.assertEqual({noted and size > 6704 for size, noted in map(cut_to, range(299, 317))}, {True})
+        size, noted = cut_to(298)
+        self.assertTrue(noted and size <= 6704, (size, noted))
 
     def test_a_crowded_turn_that_fits_a_character_a_page_is_not_cut_to_no_room_notes(self):
         # Without the note the turn fits up to bound 94. With it, it fits at bound 81, each of the
@@ -1495,12 +1516,12 @@ class ReviewEvidenceTests(unittest.TestCase):
             high = max(len(result.encode("utf-8")) for result in results) + last_resort
             token = h.EVIDENCE_PAGE.set((600, 512))
             try:
-                threshold = h.page_overhead(len(originals)) - h.page_overhead(3)
-                low, top = 0, high                                    # the bound from which no note applies
+                low, top = 0, high                                    # about the bound from which no note applies
                 while top - low > 1:
                     middle = (low + top) // 2
                     cost = sum(h.evidence_cost(cut(middle)[at]["content"]) for at, _ in originals)
-                    low, top = (low, middle) if cost >= threshold else (middle, top)
+                    low, top = (low, middle) if cost >= self.extra_calls_cost(
+                        [cut(middle)[0]] + [cut(middle)[at] for at, _ in originals]) else (middle, top)
                 bound = min(max(top + rnd.randrange(-30, 30), 1), high - 1)
                 room = h.prompt_size(cut(bound), []) + rnd.randrange(3 * len(calls))
                 started, parts, real_note = [], [], h.dropped_note

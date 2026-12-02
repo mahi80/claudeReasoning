@@ -1065,14 +1065,18 @@ def with_shortened(turn: list[dict], evidence: list[tuple[int, str]]) -> list[di
     shortened, if it makes more than three evidence calls and the evidence its pages show costs
     the request less than its calls beyond three do. The reviewer's room holds three reads, so
     then fewer calls show more; a note on a turn cut less makes an obedient reviewer slower, not
-    faster. `evidence` holds the position of each evidence result in the turn and its content
-    before it was shortened."""
+    faster. A call beyond three costs its call and result envelope, and what its result costs
+    besides the evidence it shows, such as a page's index and offsets: fewer calls free that too,
+    so each call beyond three is charged the mean over this turn's results. `evidence` holds the
+    position of each evidence result in the turn and its content before it was shortened."""
     if EVIDENCE_PAGE.get() is None or len(evidence) <= 3:
         return turn
     pages = [(at, page) for at, before in evidence
              if (page := shortened_page(before, turn[at]["content"])) is not None]
-    if not pages or sum(evidence_cost(turn[at]["content"]) for at, _ in evidence) >= \
-            page_overhead(len(evidence)) - page_overhead(3):
+    calls = len(evidence)
+    shown = sum(evidence_cost(turn[at]["content"]) for at, _ in evidence)
+    fields = sum(len(json.dumps(turn[at]["content"])) for at, _ in evidence) - shown
+    if not pages or shown >= page_overhead(calls) - page_overhead(3) + fields * (calls - 3) // calls:
         return turn
     at = pages[0][0]
     note = shortened_note([page for _, page in pages])
