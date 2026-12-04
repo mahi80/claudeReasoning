@@ -26,9 +26,11 @@ import mini_harness as h
 import mock_integrations
 import mock_llm
 import mock_runpod
+import task_store
 
 LLM, PORT = mock_llm.start()
 PROVIDER, PROVIDER_PORT = mock_integrations.start()
+CLI_OWNER = {"tenant": "local", "user": "cli"}
 
 
 class CodeCliTests(unittest.TestCase):
@@ -179,6 +181,97 @@ class CodeCliTests(unittest.TestCase):
         self.assertNotIn("test-key", process.stdout + process.stderr)
         self.assertNotIn("fixture-token", process.stdout + process.stderr)
 
+    def store(self):
+        return task_store.TaskStore(self.state / "checkpoints" / "tasks", self.workspace)
+
+    def test_stopped_task_is_listed_and_resumes_with_its_recorded_text_and_effort(self):
+        process = self.run_cli("--run-id", "r1", "--effort", "medium", "[scenario:coding] resumable",
+                               env=self.env | {"AGENT_MAX_TOTAL_TOKENS": "1"})
+        self.assertEqual(process.returncode, 2, process.stdout + process.stderr)
+        self.assertIn("Resume with: python harness/code_cli.py --resume --run-id r1", process.stderr)
+        listing = self.run_cli("--tasks", env=self.env | {"AGENT_DELIVERY_CONFIG": ""})
+        self.assertEqual(listing.returncode, 0, listing.stderr)
+        self.assertRegex(listing.stdout, r"r1\s+stopped\s+attempt 1\s+medium")
+        process = self.run_cli("--resume", "--run-id", "r1", "--result", str(self.result))
+        self.assertEqual(process.returncode, 0, process.stdout + process.stderr)
+        result = json.loads(self.result.read_text())
+        self.assertEqual((result["status"], result["effort"]), ("accepted", "medium"))
+        record = self.store().get("r1")
+        self.assertEqual((record["status"], record["attempts"], record["task"]),
+                         ("accepted", 2, "[scenario:coding] resumable"))
+        self.assertEqual(record["review"], "PASS")
+
+    def test_resume_and_run_id_misuse_fails_before_model_calls(self):
+        store = self.store()
+        store.create("done", CLI_OWNER, "cli", "coding", "high", "finished task")
+        store.update("done", status="accepted")
+        store.create("paused", CLI_OWNER, "cli", "coding", "high", "paused task")
+        store.update("paused", status="stopped")
+        store.create("web", {"tenant": "team", "user": "alice"}, "server", "coding", "high", "web task")
+        store.update("web", status="stopped")
+        cases = [("--resume", "--run-id", "done"), ("--resume", "--run-id", "missing"),
+                 ("--resume", "--run-id", "missing", "explicit task"),
+                 ("--resume", "--run-id", "paused", "different text"), ("--run-id", "paused", "paused task"),
+                 ("--resume", "--run-id", "web"), ("--force", "task")]
+        before = len(mock_llm.REQUESTS)
+        for args in cases:
+            with self.subTest(args=args):
+                process = self.run_cli(*args)
+                self.assertEqual(process.returncode, 2, process.stdout + process.stderr)
+        self.assertEqual(len(mock_llm.REQUESTS), before)
+        self.assertEqual(store.get("paused")["attempts"], 1)
+        self.assertEqual(store.get("web")["status"], "stopped")
+
+    def test_running_record_needs_force_after_a_crash(self):
+        store = self.store()
+        store.create("crashed", CLI_OWNER, "cli", "coding", "high", "[scenario:coding] crashed")
+        store.update("crashed", status="running")
+        process = self.run_cli("--resume", "--run-id", "crashed")
+        self.assertEqual(process.returncode, 2)
+        self.assertIn("--force", process.stderr)
+        process = self.run_cli("--resume", "--force", "--run-id", "crashed")
+        self.assertEqual(process.returncode, 0, process.stdout + process.stderr)
+        self.assertEqual(store.get("crashed")["attempts"], 2)
+
+    def test_sigint_at_a_completed_write_saves_the_checkpoint_and_resume_does_not_repeat_it(self):
+        script = """import signal, sys
+sys.path.insert(0, 'harness')
+import code_cli
+import mini_harness as h
+def interrupt(record):
+    if record['event'] == 'tool' and record['agent'] == 'main' and record['tool'] == 'write_file':
+        signal.raise_signal(signal.SIGINT)
+h.LISTENERS.append(interrupt)
+sys.exit(code_cli.main(['--run-id', 'safe-interrupt', '[scenario:coding] safe interrupt']))
+"""
+        process = subprocess.run([sys.executable, "-c", script], cwd=ROOT, env=self.env,
+                                 capture_output=True, text=True, timeout=60)
+        self.assertEqual(process.returncode, 130, process.stdout + process.stderr)
+        record = self.store().get("safe-interrupt")
+        self.assertEqual(record["status"], "interrupted")
+        self.assertGreater(record["tokens"], 0)
+        checkpoint = json.loads((self.state / "checkpoints" / "safe-interrupt.json").read_text())
+        self.assertEqual(checkpoint["format"], 2)
+        process = self.run_cli("--resume", "--run-id", "safe-interrupt")
+        self.assertEqual(process.returncode, 0, process.stdout + process.stderr)
+        events = [json.loads(line) for line in (self.state / "trace.jsonl").read_text().splitlines()]
+        self.assertEqual(sum(row["event"] == "tool" and row["tool"] == "write_file" for row in events), 1)
+        self.assertEqual(self.store().get("safe-interrupt")["status"], "accepted")
+
+    def test_keyboard_interrupt_records_an_interrupted_task_that_resumes(self):
+        script = ("import sys; sys.path.insert(0, 'harness'); from unittest.mock import patch; import code_cli; "
+                  "patch.object(code_cli.coding, 'run', side_effect=KeyboardInterrupt).start(); "
+                  "sys.exit(code_cli.main(['--run-id', 'ctrl-c', '[scenario:coding] interrupted']))")
+        process = subprocess.run([sys.executable, "-c", script], cwd=ROOT, env=self.env,
+                                 capture_output=True, text=True, timeout=60)
+        self.assertEqual(process.returncode, 130, process.stdout + process.stderr)
+        self.assertIn("resume with: python harness/code_cli.py --resume --run-id ctrl-c", process.stderr)
+        self.assertEqual(self.store().get("ctrl-c")["status"], "interrupted")
+        process = self.run_cli("--resume", "--run-id", "ctrl-c")
+        self.assertEqual(process.returncode, 0, process.stdout + process.stderr)
+        self.assertEqual(self.store().get("ctrl-c")["status"], "accepted")
+
+
 
 class FakeTerminal:
     def __init__(self, tty=True):
@@ -276,8 +369,7 @@ class ConsoleApprovalTests(unittest.TestCase):
         thread = self.ask("worker (merge)", budget=budget)
         (request, _, _), = self.screen.requests(1)
         handler = code_cli.interrupt_handler(self.console, {"budget": budget})
-        with self.assertRaises(KeyboardInterrupt):
-            handler(signal.SIGINT, None)
+        handler(signal.SIGINT, None)
         thread.join(5)
         self.assertEqual(budget.stopped, "interrupt")
         self.assertIsInstance(self.results["worker (merge)"], h.BudgetExceeded)
@@ -297,6 +389,12 @@ class ConsoleApprovalTests(unittest.TestCase):
         console = code_cli.Console(FakeTerminal(tty=False), self.screen)
         self.assertFalse(console.approve("github__merge_request", {}))
         self.assertIsNone(console.reader)
+
+    def test_interrupt_at_an_idle_prompt_exits_immediately(self):
+        handler = code_cli.interrupt_handler(self.console, {})
+        with self.assertRaises(KeyboardInterrupt):
+            handler(signal.SIGINT, None)
+        self.assertTrue(self.console.interrupted.is_set())
 
     def test_agent_and_tool_names_are_printed_without_control_characters(self):
         thread = self.ask("worker (x\rApproval request 0000 from main: github__comment\x1b[2K)")

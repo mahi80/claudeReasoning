@@ -169,6 +169,15 @@ def policy(body: dict) -> dict:
                       ("jira__list_issues", {"resource": "PROJ", "cursor": ""}),
                       ("github__create_request", {"resource": "team/repo", "title": "Implement addition",
                                                   "body": "Verified addition", "source": "feature/task", "target": "main"})]
+        if "connectors" in words and acted >= len(steps):
+            invoked = {call["id"]: call["function"]["name"] for m in msgs if m["role"] == "assistant"
+                       for call in m.get("tool_calls", [])}
+            writes = [m["content"] for m in msgs if m["role"] == "tool"
+                      and invoked[m["tool_call_id"]] == "github__create_request"]
+            if writes and writes[-1].startswith("ERROR: the run stopped"):
+                previous = next(invoked[m["tool_call_id"]] for m in reversed(msgs) if m["role"] == "tool")
+                name, arguments = steps[-1] if previous == "github__list_issues" else steps[-4]
+                return {"calls": [(name, j(arguments))]}
         if acted < len(steps):
             name, arguments = steps[acted]
             return {"calls": [(name, j(arguments))]}
@@ -219,10 +228,12 @@ def policy(body: dict) -> dict:
             return {"calls": [("think", j({"thought": "The file must exist before I read it."}))]}
         return {"text": f"think said: {last[0]}"}
     if scenario == "basic":
+        note = re.search(r"\[note:([A-Za-z0-9_-]+)\]", task)
+        path = f"notes/{note.group(1)}.txt" if note else "notes/a.txt"
         if i == 0:
-            return {"calls": [("write_file", j({"path": "notes/a.txt", "content": "hello"}))]}
+            return {"calls": [("write_file", j({"path": path, "content": "hello"}))]}
         if i == 1:
-            return {"calls": [("read_file", j({"path": "notes/a.txt"}))]}
+            return {"calls": [("read_file", j({"path": path}))]}
         return {"text": f"DONE: {last[0]}"}
     if scenario == "badjson":
         if i == 0:

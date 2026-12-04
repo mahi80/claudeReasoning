@@ -299,7 +299,7 @@ available, but also waits for the workspace lock during configured coding execut
 export AGENT_DELIVERY_CONFIG=/etc/agent/checks.json
 python harness/code_cli.py --result /tmp/coding-result.json "Implement the requested change"
 python harness/code_cli.py --interactive
-python harness/code_cli.py --resume --run-id <previous-run-id> "The exact original task"
+python harness/code_cli.py --resume --run-id <previous-run-id>
 ```
 
 CLI exit codes: 0 accepted, 1 rejected, 2 stopped, 3 failed, 130 interrupted.
@@ -307,7 +307,7 @@ Results, reports and configuration must remain outside the workspace. In a real
 terminal each approval names its agent and a request id; type `yes <id>` for that
 request. Plain `yes`, pretyped input and piped stdin cannot approve a publication.
 `APPROVAL_TIMEOUT` defaults to 300 seconds and is bounded by the run deadline. Ctrl-C
-denies pending approvals and stops the shared run; inspect changes before resuming.
+invalidates pending approvals and stops the shared run; inspect changes before resuming.
 The coding CLI requires an already-running model pod and never starts or stops it;
 the operator remains responsible for GPU billing. Chat retains its idle watchdog.
 
@@ -315,6 +315,37 @@ Checks and shell commands have bounded output (1 MiB) and process-tree cleanup o
 timeout, cancellation or output overflow. Python checks set `PYTHONSAFEPATH=1`, and
 workspace-owned check executables are refused. These protections do not make arbitrary
 model-written tests trustworthy or provide OS isolation.
+
+### Cancel and resume tasks
+
+Every chat or coding task is saved as a record under `AGENT_TASKS`. Each record holds
+the owner, the task text, the effort, the status, the attempt count, the answer, the
+check results, the review and the tokens used. In the chat UI:
+
+- An active task has a **Cancel** button. Cancelling stops the task at the next step
+  boundary or approval, and records it as cancelled.
+- A stopped, cancelled, interrupted or failed task has a **Resume** button.
+- The page lists your last ten tasks after a reload. Other users cannot see them, or
+  cancel or resume them.
+- When the server restarts, tasks that were still queued or running are marked
+  interrupted.
+
+In the terminal:
+
+```bash
+python harness/code_cli.py --run-id fix-login "Fix the login redirect and add a test"
+python harness/code_cli.py --tasks                            # id, status, attempt, effort, time, task
+python harness/code_cli.py --resume --run-id fix-login        # same text and effort, next attempt
+python harness/code_cli.py --resume --force --run-id fix-login  # only if the earlier process crashed
+```
+
+Ctrl+C records the task as interrupted and prints the resume command. During execution
+it stops through the shared budget so the current tool result can be checkpointed.
+A resume uses that run's format-2 checkpoint and evidence journal, preserves completed
+tool results, and starts fresh time and token budgets. Checks and the independent review
+run again before a task can be accepted. Accepted and rejected tasks cannot be resumed;
+start a new task instead. An abrupt crash can leave the last operation uncertain:
+inspect provider and workspace state before repeating it; this is not exactly-once delivery.
 
 ### Approved GitHub, GitLab and Jira connectors
 
@@ -513,6 +544,7 @@ that GPU, so it cannot decide its own start.
 | `AGENT_SKILLS` | `skills` | Folder of `<name>/SKILL.md` |
 | `AGENT_TRACE` | `trace.jsonl` | One JSON line per model call and tool call |
 | `AGENT_CHECKPOINTS` | `checkpoints` | Saved state for `--resume` |
+| `AGENT_TASKS` | `checkpoints/tasks` | Task records for cancel and resume; must be outside the workspace |
 | `AGENT_MAX_STEPS` | `0` | Lowers the step cap for every effort level; `0` keeps each level's own cap |
 | `AGENT_CONTEXT_BUDGET` | `24000` | Soft message-size estimate for compaction; the context-window preflight also includes schemas |
 | `AGENT_MCP_CONFIG` | unset | Operator-controlled JSON file of approved servers and tool allowlists |
@@ -591,6 +623,9 @@ stop the GPU or cap rental spending: export results and stop the pod yourself.
 - **Chat requires operator-configured login**, but all runs still share one workspace.
   Ownership checks protect runs and approvals, not filesystem or credential isolation;
   use one trusted tenant and separate OS sandboxes before exposing it to untrusted users.
+- **Cancel is not instant.** In-flight model calls, provider requests or pod starts can
+  finish before the task stops. Checks and shell process trees stop at their next budget
+  check. File edits and accepted provider writes remain; inspect them before resuming.
 - **vLLM's API key does not protect every endpoint** (only `/v1`, `/v2` and `/inference`).
   For sensitive data, do not expose port 8000 through the public proxy.
 - **Model cards overstate tool-calling reliability.** Choose a model from your own eval

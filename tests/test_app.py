@@ -42,7 +42,7 @@ import uvicorn  # noqa: E402
 import pod_manager  # noqa: E402
 import server  # noqa: E402
 
-server.h.WORKSPACE.mkdir(parents=True)
+(server.h.WORKSPACE / "notes").mkdir(parents=True)
 with socket.socket() as s:
     s.bind(("127.0.0.1", 0))
     port = s.getsockname()[1]
@@ -107,7 +107,7 @@ check("index page", 'hx-post="/chat"' in page and 'hx-ext="sse"' in page
 # 2. cold start: two requests at once start the pod exactly once and both finish
 ids, logs = [], {}
 for n in (1, 2):
-    run_id, fragment = post_chat(f"[scenario:basic] ui cold {n}")
+    run_id, fragment = post_chat(f"[scenario:basic] [note:cold-{n}] ui cold {n}")
     ids.append(run_id)
 threads = [threading.Thread(target=lambda r=r: logs.__setitem__(r, read_events(r))) for r in ids]
 [t.start() for t in threads]
