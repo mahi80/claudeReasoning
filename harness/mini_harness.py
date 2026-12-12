@@ -885,9 +885,9 @@ def fit_exchange(turns: list[dict], fits: Callable[[list[dict]], bool]) -> list[
     into a summary before the model has seen its results: first the reasoning kept with its
     calls, then its tool results to a common bound (evidence pages losing their end, others
     marked), then the turn's own text and think thoughts. During a review those give way before
-    its pages where they would take more of the room than the evidence shown, and a turn with more
-    evidence calls than its room holds names the pages it cut short (see with_shortened). None if
-    even that cannot fit."""
+    its pages where the pages show less evidence than cutting the words would free and would show
+    more beside them, and a turn with more evidence calls than its room holds names the pages it
+    cut short (see with_shortened). None if even that cannot fit."""
     if fits(turns):
         return turns
     head, rest = dict(turns[0]), list(turns[1:])
@@ -906,23 +906,28 @@ def fit_exchange(turns: list[dict], fits: Callable[[list[dict]], bool]) -> list[
         by_id = {c["id"]: c["function"]["name"] for c in calls}
         names = {i: by_id.get(rest[i].get("tool_call_id")) for i in answers}
 
-    def cut(speaker: dict, bound: int) -> list[dict]:
-        # Evidence pages lose their end, so they may go below the floor other results keep.
+    def cut(speaker: dict, bound: int, others: int | None = None) -> list[dict]:
+        # Evidence pages lose their end, so they may go below the floor other results keep. Those
+        # are cut to `others` too, if that is smaller.
         turn = [speaker]
         for i, m in enumerate(rest):
             if i in results:
                 tool = names.get(i)
-                m = dict(m, content=shorten_result(
-                    m["content"], tool, bound if tool in EVIDENCE_TOOLS else max(bound, 200)))
+                m = dict(m, content=shorten_result(m["content"], tool, bound if tool in EVIDENCE_TOOLS
+                                                   else max(bound if others is None else min(bound, others), 200)))
             turn.append(m)
         return turn
     originals = [(i + 1, rest[i]["content"]) for i in results if names.get(i) in EVIDENCE_TOOLS]
 
-    def shortened(speaker: dict, crowded: bool = False) -> tuple[int | None, list[dict]] | None:
-        if fits([speaker] + rest):                    # shorter words may be all it takes
-            return None, [speaker] + rest
-        high = max((len(rest[i]["content"].encode("utf-8")) for i in results), default=0)
-        return cut_to_fit(lambda bound: cut(speaker, bound), originals, high, fits, crowded)
+    def shortened(speaker: dict, crowded: bool = False,
+                  others: int | None = None) -> tuple[int | None, list[dict]] | None:
+        # The turn beside `speaker`, its results cut to the largest bound that fits, and those that
+        # are not evidence to no more than `others`: the bound is then that of the evidence pages.
+        high = max((len(rest[i]["content"].encode("utf-8")) for i in results
+                    if others is None or names.get(i) in EVIDENCE_TOOLS), default=0)
+        if fits(turn := cut(speaker, high, others)):  # shorter words may be all it takes
+            return (None if turn == [speaker] + rest else high), turn
+        return cut_to_fit(lambda bound: cut(speaker, bound, others), originals, high, fits, crowded)
 
     def sent(fitted: tuple[int | None, list[dict]]) -> list[dict]:
         if fitted[0] is not None:
@@ -935,14 +940,16 @@ def fit_exchange(turns: list[dict], fits: Callable[[list[dict]], bool]) -> list[
     # Shorten the results; if a page then had no room at all, shorten the turn's own words instead.
     loud = shortened(head)
     if loud is not None and not any(str(m.get("content", "")).startswith(NO_ROOM) for m in loud[1][1:]):
-        if EVIDENCE_PAGE.get() is not None:
+        if EVIDENCE_PAGE.get() is not None and originals:
             # During a review the words give way too where the pages show less evidence than shorter
             # words would free: the words would take most of the room the reviewer reads with, turn
-            # after turn. They give way no further than it takes to show the pages that then fit, and
-            # a turn noted as crowded keeps its note: fewer calls would make room for both.
+            # after turn. They give way to the pages alone, as results that are not evidence keep no
+            # more than they had beside the whole words, and no further than it takes to show the
+            # pages that then fit. A turn noted as crowded keeps its note while a page is still cut
+            # short: fewer calls would make room for both.
             speaker = quieter(head)
             if shown(loud[1]) < prompt_size([head], []) - prompt_size([speaker], []):
-                quiet = shortened(speaker, crowded=loud[1] != cut(head, loud[0]))
+                quiet = shortened(speaker, crowded=loud[1] != cut(head, loud[0]), others=loud[0])
                 if quiet is not None and shown(quiet[1]) > shown(loud[1]):
                     return with_words(head, sent(quiet)[1:], fits)
         return sent(loud)
@@ -1098,9 +1105,10 @@ def with_shortened(turn: list[dict], evidence: list[tuple[int, str]], crowded: b
     besides the evidence it shows, such as a page's index and offsets: fewer calls free that too,
     so each call beyond three is charged the mean over this turn's results. (That is more than most
     calls free: both counts hold the quotes around a result, two bytes a call, and page_overhead
-    counts a 64-character id and long arguments.) A `crowded` turn is noted whatever its pages show:
-    one that carried the note until its own words gave way. `evidence` holds the position of each
-    evidence result in the turn and its content before it was shortened."""
+    counts a 64-character id and long arguments.) A `crowded` turn is noted whatever its pages show,
+    as long as one is still cut short: one that carried the note until its own words gave way.
+    `evidence` holds the position of each evidence result in the turn and its content before it
+    was shortened."""
     if EVIDENCE_PAGE.get() is None or len(evidence) <= 3:
         return turn
     pages = [(at, page) for at, before in evidence
@@ -1129,17 +1137,37 @@ def with_note(content: str, note: str, field: str = "dropped") -> str:
     return f"{content}; {note}"
 
 
+def think_thought(arguments: str) -> tuple[dict, str]:
+    """A think call's arguments as quieter() reads them: the JSON object they hold ({} if none) and
+    the thought, which is the object's "thought", or the arguments as text if they are no object."""
+    try:
+        value = json.loads(arguments)
+    except (ValueError, RecursionError):
+        value = None
+    if isinstance(value, dict):
+        return value, str(value.get("thought", ""))
+    return {}, str(arguments)
+
+
+def own_words(head: dict) -> list[str]:
+    """An assistant turn's own words as quieter() cuts them: its text and its think calls' thoughts."""
+    words = [head["content"]] if isinstance(head.get("content"), str) else []
+    return words + [think_thought(c["function"]["arguments"])[1]
+                    for c in head.get("tool_calls") or [] if c["function"]["name"] == "think"]
+
+
 def quieter(head: dict, limit: int = 200) -> dict:
-    """The assistant turn with its own text and think thoughts cut to their start and end."""
+    """The assistant turn with its own words cut to their start and end, at most `limit` bytes
+    each: its text and the thought of each think call (see think_thought). A call whose thought
+    needs no cut is left as the model wrote it, and one cut keeps its other arguments."""
     calls = []
     for c in head.get("tool_calls") or []:
         if c["function"]["name"] == "think":
+            arguments, thought = think_thought(c["function"]["arguments"])
             try:
-                try:
-                    thought = str(json.loads(c["function"]["arguments"]).get("thought", ""))
-                except (ValueError, AttributeError, RecursionError):
-                    thought = str(c["function"]["arguments"])
-                c = dict(c, function=dict(c["function"], arguments=json.dumps({"thought": clip_bytes(thought, limit)})))
+                if len(thought.encode("utf-8")) > limit:
+                    c = dict(c, function=dict(c["function"], arguments=json_text(
+                        dict(arguments, thought=clip_bytes(thought, limit)))))
             except UnicodeError:                      # a lone surrogate: leave the call as it is
                 pass
         calls.append(c)
@@ -1156,13 +1184,30 @@ def quieter(head: dict, limit: int = 200) -> dict:
 
 def with_words(head: dict, results: list[dict], fits: Callable[[list[dict]], bool]) -> list[dict]:
     """The assistant turn beside `results`, its own words cut no further than it takes to fit."""
-    low, high = 200, prompt_size([head], [])          # quieter()'s limits: it fits at low, and high cuts no words
-    while high - low > 1:
-        middle = (low + high) // 2
-        if fits([quieter(head, middle)] + results):
-            low = middle
-        else:
-            high = middle
+    def largest(low: int, high: int) -> int:          # the turn fits at low, and is taken not to at high
+        while high - low > 1:
+            middle = (low + high) // 2
+            if fits([quieter(head, middle)] + results):
+                low = middle
+            else:
+                high = middle
+        return low
+    whole = prompt_size([head], [])                   # quieter()'s limits: it fits at 200, and `whole` cuts no words
+    low = largest(200, whole)
+    # A word kept whole sheds clip_bytes' marker, so the turn can fit at a word's own length though
+    # it does not just below it. Above each such length the turn grows with the limit up to the
+    # next one: take the longest that fits, and as much of the room above it.
+    lengths = set()
+    for word in own_words(head):
+        try:
+            lengths.add(len(word.encode("utf-8")))
+        except UnicodeError:                          # quieter() leaves such a word whole
+            pass
+    ends = sorted((n for n in lengths if n > low), reverse=True)
+    for above, n in zip([whole] + ends, ends):
+        if fits([quieter(head, n)] + results):
+            low = largest(n, above)
+            break
     return [quieter(head, low)] + results
 
 
