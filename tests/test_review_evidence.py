@@ -18,6 +18,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "harness"))
 NOT_RUN = "ERROR: not run: the run had already stopped."
+WORDS = "I am reading the next page of each record and checking it against the task. "
 
 
 class ReviewEvidenceTests(unittest.TestCase):
@@ -839,6 +840,159 @@ class ReviewEvidenceTests(unittest.TestCase):
         quiet = self.h.quieter(head)
         self.assertEqual(quiet["tool_calls"][0], think)
         self.assertLess(len(quiet["content"]), 300)
+        self.assertEqual(self.h.quieter(head, as_written=False)["tool_calls"][0], think)   # where the results find no room too
+        text = "\ud800" + "z" * 600                                                       # and a text it cannot clip
+        self.assertEqual(self.h.quieter(dict(head, content=text))["content"], text)
+
+    def nested_too_deep(self):
+        """json.loads as a small stack runs it, Windows' for one: arguments nested deep raise
+        RecursionError, where a larger stack parses them and then fails with ValueError."""
+        loads = json.loads
+
+        def parse(text, *args, **kwargs):
+            if isinstance(text, str) and text.startswith("[" * 1000):
+                raise RecursionError("maximum recursion depth exceeded while decoding a JSON array")
+            return loads(text, *args, **kwargs)
+        return patch.object(json, "loads", parse)
+
+    def test_quieter_cuts_a_thought_nested_too_deep_to_parse_as_text(self):
+        think = {"id": "t", "type": "function", "function": {"name": "think", "arguments": "[" * 20000}}
+        with self.nested_too_deep():
+            quiet = self.h.quieter({"role": "assistant", "content": None, "tool_calls": [think]})
+        self.assertEqual(json.loads(quiet["tool_calls"][0]["function"]["arguments"]),
+                         {"thought": self.h.clip_bytes("[" * 20000, 200)})
+
+    def test_quieter_cuts_a_think_calls_thought_and_leaves_the_rest_as_the_model_wrote_it(self):
+        # A call without a thought, or with one short enough, is left as it is, and a call whose
+        # thought is cut keeps its other arguments. The thought is written as the model sent it, its
+        # characters escaped once: written as \u escapes, they would be escaped again in the request.
+        thought = "正在检查这一页的测试结果。" * 60
+        arguments = ['{"thoughts": "' + "w" * 3000 + '"}', '{"thought":"short"}',
+                     json.dumps({"thought": thought, "step": 3}, ensure_ascii=False)]
+        head = {"role": "assistant", "content": None, "tool_calls": [
+            {"id": f"t{n}", "type": "function", "function": {"name": "think", "arguments": text}} for n, text in enumerate(arguments)]}
+        quiet = self.h.quieter(head)
+        self.assertEqual(quiet["tool_calls"][:2], head["tool_calls"][:2])
+        cut = quiet["tool_calls"][2]["function"]["arguments"]
+        self.assertEqual(json.loads(cut), {"thought": self.h.clip_bytes(thought, 200), "step": 3})
+        self.assertEqual(cut, self.h.json_text(json.loads(cut)))
+        self.assertEqual(self.h.quieter(head, 10 ** 6), head)
+        limited = self.h.quieter(head, 1000)["tool_calls"][2]["function"]["arguments"]
+        self.assertEqual(json.loads(limited)["thought"], self.h.clip_bytes(thought, 1000))   # a limit in bytes
+
+    def test_quieter_cuts_arguments_that_hold_no_object_as_text(self):
+        # Arguments cut off by the token limit, plain text or a JSON string hold no object: the call
+        # is cut as text, its thought being all its arguments.
+        text = "I should check the next page before I answer. " * 12
+        for case, arguments in (("cut off", json.dumps({"thought": text})[:-40]), ("plain text", text),
+                                ("a JSON string", json.dumps(text))):
+            with self.subTest(case=case):
+                think = {"id": "t", "type": "function", "function": {"name": "think", "arguments": arguments}}
+                quiet = self.h.quieter({"role": "assistant", "content": None, "tool_calls": [think]})
+                self.assertEqual(json.loads(quiet["tool_calls"][0]["function"]["arguments"]),
+                                 {"thought": self.h.clip_bytes(arguments, 200)})
+
+    def test_quieter_cuts_a_thought_alone_where_its_other_arguments_cannot_be_written_again(self):
+        # On Python 3.14 json.dumps needs more stack than json.loads, so arguments nested deep enough
+        # parse and then cannot be written again. The cut call is then its thought alone, written as
+        # any other, rather than raise.
+        thought = "Prüfe die nächste Seite. " * 30
+        think = {"id": "t", "type": "function", "function": {
+            "name": "think", "arguments": json.dumps({"thought": thought, "plan": {"step": 1}})}}
+        dumps = json.dumps
+
+        def write(value, *args, **kwargs):
+            if isinstance(value, dict) and "plan" in value:
+                raise RecursionError("maximum recursion depth exceeded while encoding a JSON object")
+            return dumps(value, *args, **kwargs)
+        for limit in (200, 300):
+            with self.subTest(limit=limit):
+                with patch.object(json, "dumps", write):
+                    quiet = self.h.quieter({"role": "assistant", "content": None, "tool_calls": [think]}, limit)
+                self.assertEqual(quiet["tool_calls"][0]["function"]["arguments"],
+                                 self.h.json_text({"thought": self.h.clip_bytes(thought, limit)}))
+
+    def odd_think_calls(self):
+        """Odd think calls as the model wrote them, each with the call written as its thought alone: a
+        misnamed key or another key, which the tool's schema does not allow, or long padding, which it does."""
+        thought = (WORDS * 60)[:3000]
+        return (("misnamed key", json.dumps({"thoughts": thought}), '{"thought": ""}'),
+                ("another key", json.dumps({"thought": "check it", "plan": thought}), '{"thought": "check it"}'),
+                ("padding", '{"thought": "prüfe es"' + " " * 3000 + "}", '{"thought": "prüfe es"}'))
+
+    def test_an_odd_think_call_still_gives_way_where_the_results_find_no_room_beside_the_whole_words(self):
+        # Another agent's turn: three file reads beside an odd think call. No cut of the results fits
+        # beside the whole words, so the words go to their start and end, each think call its thought
+        # alone, as before. Kept as the model wrote it, the call left no room for any cut of the
+        # results, and the exchange was folded.
+        h = self.h
+        listing = "".join(f"src/module_{n:04d}.py: def handler_{n}(request): return respond(request)\n" for n in range(50))[:3000]
+        for case, arguments, written in self.odd_think_calls():
+            with self.subTest(case=case):
+                head = {"role": "assistant", "content": (WORDS * 20)[:1000], "tool_calls": [
+                    {"id": "t", "type": "function", "function": {"name": "think", "arguments": arguments}}] + [
+                    {"id": f"f{n}", "type": "function", "function": {"name": "read_file", "arguments": json.dumps({"path": f"m{n}.py"})}}
+                    for n in range(3)]}
+                turns = [head, {"role": "tool", "tool_call_id": "t", "content": "noted"}] + [
+                    {"role": "tool", "tool_call_id": f"f{n}", "content": listing} for n in range(3)]
+                fitted = h.fit_exchange(turns, lambda turn: h.prompt_size(turn, []) <= 3000)
+                self.assertIsNotNone(fitted)
+                self.assertEqual(fitted[0]["tool_calls"][0]["function"]["arguments"], written)
+
+    def test_a_reviewer_turn_with_no_room_keeps_its_calls_beside_an_odd_think_call(self):
+        # Three reads and six directory listings beside an odd think call. No cut of the results fits
+        # even beside the words' start and end, so the turn keeps its calls and notes its results, each
+        # think call its thought alone, as before. Kept as the model wrote it, the call left no room for
+        # the notes, and the turn kept only its reads.
+        h = self.h
+        self.budget.observations = [{"agent": "worker", "tool": "read_file", "arguments": json.dumps({"path": f"f{n}.txt"}),
+                                     "result": "".join(f"record {n} line {m}\n" for m in range(60))} for n in range(3)]
+        self.enable_evidence()
+        for case, arguments, written in self.odd_think_calls():
+            with self.subTest(case=case):
+                calls = [{"id": "t", "type": "function", "function": {"name": "think", "arguments": arguments}}]
+                calls += [{"id": f"r{n}", "type": "function", "function": {
+                    "name": "read_evidence", "arguments": json.dumps({"index": n, "offset": 0})}} for n in range(3)]
+                calls += [{"id": f"d{n}", "type": "function", "function": {
+                    "name": "list_dir", "arguments": json.dumps({"path": f"d{n}"})}} for n in range(6)]
+                turns = [{"role": "assistant", "content": (WORDS * 20)[:1000], "tool_calls": calls},
+                         {"role": "tool", "tool_call_id": "t", "content": "noted"}]
+                turns += [{"role": "tool", "tool_call_id": f"r{n}", "content": h.read_evidence(n, 0)} for n in range(3)]
+                turns += [{"role": "tool", "tool_call_id": f"d{n}", "content": "entry\n" * 333} for n in range(6)]
+                parts = []
+                token = h.EVIDENCE_PAGE.set((600, 512))
+                try:
+                    with patch.object(h, "trace", side_effect=lambda event, **data: parts.append(data)):
+                        fitted = h.fit_exchange(turns, lambda turn: h.prompt_size(turn, []) <= 3000)
+                finally:
+                    h.EVIDENCE_PAGE.reset(token)
+                self.assertEqual(parts, [{"part": "noted"}])
+                self.assertEqual([c["id"] for c in fitted[0]["tool_calls"]], [c["id"] for c in calls])
+                self.assertEqual(fitted[0]["tool_calls"][0]["function"]["arguments"], written)
+
+    def test_a_crowded_turns_words_give_way_beside_an_odd_think_call_left_as_written(self):
+        # Twelve reads beside 4000 characters of text and a think call with a misnamed key. The text
+        # gives way to the pages, and the call stays as the model wrote it, as it was measured, so
+        # the turn fits.
+        h = self.h
+        self.budget.observations = [{"agent": "worker", "tool": "read_file", "arguments": json.dumps({"path": f"f{n}.txt"}),
+                                     "result": "".join(f"record {n} line {m}\n" for m in range(60))} for n in range(12)]
+        self.enable_evidence()
+        think = {"id": "t", "type": "function", "function": {"name": "think", "arguments": json.dumps({"thoughts": (WORDS * 60)[:3000]})}}
+        calls = [think] + [{"id": f"r{n}", "type": "function", "function": {
+            "name": "read_evidence", "arguments": json.dumps({"index": n, "offset": 0})}} for n in range(12)]
+        turns = [{"role": "assistant", "content": (WORDS * 60)[:4000], "tool_calls": calls},
+                 {"role": "tool", "tool_call_id": "t", "content": "noted"}]
+        turns += [{"role": "tool", "tool_call_id": f"r{n}", "content": h.read_evidence(n, 0)} for n in range(12)]
+        fits = lambda turn: h.prompt_size(turn, []) <= 12000                                  # noqa: E731
+        token = h.EVIDENCE_PAGE.set((600, 512))
+        try:
+            fitted = h.fit_exchange(turns, fits)
+        finally:
+            h.EVIDENCE_PAGE.reset(token)
+        self.assertTrue(fits(fitted))
+        self.assertLess(len(fitted[0]["content"]), 4000)
+        self.assertEqual(fitted[0]["tool_calls"][0], think)
 
     def test_many_parallel_reads_alone_keep_the_calls_that_fit_and_name_the_rest(self):
         self.budget.observations = [{"agent": "worker", "tool": "read_file", "arguments": json.dumps({"path": f"f{n}.txt"}),
@@ -1021,7 +1175,8 @@ class ReviewEvidenceTests(unittest.TestCase):
                                                 json.dumps({"index": 4, "offset": 7}), "[" * 20000, "[4, 7]"])]
         calls.append({"id": "l", "type": "function", "function": {"name": "list_evidence", "arguments": '{"offset": "1"}'}})
         calls.append({"id": "x", "type": "function", "function": {"name": "mystery", "arguments": "[" * 20000}})
-        note = self.h.dropped_note(calls, list(range(len(calls))))
+        with self.nested_too_deep():
+            note = self.h.dropped_note(calls, list(range(len(calls))))
         self.assertEqual(note, "7 calls in this turn were dropped for room; call them again separately; "
                                "read_evidence at index:offset ?:0, ?:?, 4:7, ?:?, ?:?; list_evidence at offset ?")
 
@@ -1044,9 +1199,10 @@ class ReviewEvidenceTests(unittest.TestCase):
         results = [m["content"] for m in messages[3:] if m["role"] == "tool"]
         self.assertTrue(results and all(r.startswith('{"index"') and json.loads(r)["content"] for r in results), results[:1])
 
-    def cut_turn(self, reads, room, others=0, review=True):
-        """One turn of `reads` parallel page reads and `others` directory listings fitted to `room`
-        request bytes, during a review or not: the messages sent and the context_fitted events."""
+    def cut_turn(self, reads, room, others=0, review=True, text=None, thought=None):
+        """One turn of `reads` parallel page reads and `others` directory listings, beside the turn's
+        own `text` and the `thought` of a think call if given, fitted to `room` request bytes, during
+        a review or not: the messages sent and the context_fitted events."""
         self.budget.observations = [{"agent": "worker", "tool": "read_file", "arguments": json.dumps({"path": f"f{n}.txt"}),
                                      "result": "".join(f"record {n} line {m}\n" for m in range(60))} for n in range(reads)]
         self.enable_evidence()
@@ -1054,9 +1210,12 @@ class ReviewEvidenceTests(unittest.TestCase):
                   "function": {"name": "read_evidence", "arguments": json.dumps({"index": n, "offset": 0})}} for n in range(reads)]
         calls += [{"id": f"d{n}", "type": "function",
                    "function": {"name": "list_dir", "arguments": json.dumps({"path": f"d{n}"})}} for n in range(others)]
-        turns = [{"role": "assistant", "content": None, "tool_calls": calls}]
-        turns += [{"role": "tool", "tool_call_id": f"r{n}", "content": self.h.read_evidence(n, 0)} for n in range(reads)]
-        turns += [{"role": "tool", "tool_call_id": f"d{n}", "content": "entry\n" * 40} for n in range(others)]
+        results = [{"role": "tool", "tool_call_id": f"r{n}", "content": self.h.read_evidence(n, 0)} for n in range(reads)]
+        results += [{"role": "tool", "tool_call_id": f"d{n}", "content": "entry\n" * 40} for n in range(others)]
+        if thought is not None:
+            calls.append({"id": "t", "type": "function", "function": {"name": "think", "arguments": json.dumps({"thought": thought})}})
+            results.append({"role": "tool", "tool_call_id": "t", "content": "noted"})
+        turns = [{"role": "assistant", "content": text, "tool_calls": calls}] + results
         parts = []
         token = self.h.EVIDENCE_PAGE.set((600, 512) if review else None)
         try:
@@ -1186,7 +1345,7 @@ class ReviewEvidenceTests(unittest.TestCase):
                                           "arguments": json.dumps({"index": n, "offset": state["cursor"][n]})}
                                          for n in unread[:state["width"]]])
             with patch.object(self.h, "call_model", side_effect=model), patch.object(
-                    self.h, "with_shortened", self.h.with_shortened if noted else lambda turn, evidence: turn):
+                    self.h, "with_shortened", self.h.with_shortened if noted else lambda turn, *_: turn):
                 verdict = self.h.review("T" * 1000, "A" * 600, "max")
             outcomes[noted] = (verdict.splitlines()[0], state["requests"], state["notes"])
         self.assertEqual(outcomes[True][0], "FAIL")
@@ -1194,18 +1353,19 @@ class ReviewEvidenceTests(unittest.TestCase):
         self.assertGreater(outcomes[True][2], 0)
         self.assertTrue(outcomes[False][0].startswith("Stopped at the 40-step limit"), outcomes)
 
-    def fitted_turn(self, calls, room, share=None):
-        """One reviewer turn of the evidence `calls`, each a tool name and its arguments, fitted to
-        `room` request bytes during a review: the messages sent, the context_fitted events and the
-        results as the calls returned them. The calls run outside a review, or, given a review's
-        EVIDENCE_PAGE as `share`, as a turn of that many reads runs them there."""
+    def fitted_turn(self, calls, room, share=None, text=None):
+        """One reviewer turn of the evidence `calls`, each a tool name and its arguments, beside the
+        turn's own `text` if given, fitted to `room` request bytes during a review: the messages
+        sent, the context_fitted events and the results as the calls returned them. The calls run
+        outside a review, or, given a review's EVIDENCE_PAGE as `share`, as a turn of that many
+        reads runs them there."""
         page, turn = self.h.EVIDENCE_PAGE.set(share), self.h.EVIDENCE_TURN.set((len(calls), 0, ()))
         try:
             results = [getattr(self.h, name)(**arguments) for name, arguments in calls]
         finally:
             self.h.EVIDENCE_TURN.reset(turn)
             self.h.EVIDENCE_PAGE.reset(page)
-        turns = [{"role": "assistant", "content": None, "tool_calls": [
+        turns = [{"role": "assistant", "content": text, "tool_calls": [
             {"id": f"c{n}", "type": "function", "function": {"name": name, "arguments": json.dumps(arguments)}}
             for n, (name, arguments) in enumerate(calls)]}]
         turns += [{"role": "tool", "tool_call_id": f"c{n}", "content": result} for n, result in enumerate(results)]
@@ -1616,17 +1776,18 @@ class ReviewEvidenceTests(unittest.TestCase):
                          [8] * 10 + [whole for whole in range(7, 0, -1) for _ in range(2)] + [0] * 3)
         self.assertTrue(cut_to(176)[2] and cut_to(176)[1] <= 4950, cut_to(176))
 
-    def largest_noted_bound(self, cut, originals, high, fits):
+    def largest_noted_bound(self, cut, originals, high, fits, crowded=False):
         """The bound a crowded turn should end on: the largest at which it fits once with_shortened
         has noted it, at or below the bound at which it fits without the note, bisected as the search
         did before the note (without it the turn grows with the bound, and the note only adds
-        bytes); None if there is none. cut(bound) cuts the turn without the note, and `originals` is
-        with_shortened's evidence."""
+        bytes); None if there is none. cut(bound) cuts the turn without the note, and `originals` and
+        `crowded` are what with_shortened takes."""
         low, top = 0, high
         while top - low > 1:
             middle = (low + top) // 2
             low, top = (middle, top) if fits(cut(middle)) else (low, middle)
-        return next((bound for bound in range(low, -1, -1) if fits(self.h.with_shortened(cut(bound), originals))), None)
+        return next((bound for bound in range(low, -1, -1)
+                     if fits(self.h.with_shortened(cut(bound), originals, crowded))), None)
 
     def test_crowded_turns_end_on_the_largest_bound_at_which_they_fit_with_their_note(self):
         # Random crowded reviewer turns of reads (some of small records of at most 100 characters,
@@ -1710,6 +1871,530 @@ class ReviewEvidenceTests(unittest.TestCase):
                 cases[last_resort, expected is not None and expected != cut(best)] += 1
         self.assertTrue(len(cases) == 4 and min(cases.values()) >= 4, cases)    # each stage ends noted, and not
         self.assertGreater(fewer, 0)                                            # and a last resort keeps fewer reads
+
+    def own_words(self, head):
+        """The text and the think thoughts an assistant turn carries."""
+        return [head["content"] or ""] + [json.loads(c["function"]["arguments"])["thought"]
+                                          for c in head["tool_calls"] if c["function"]["name"] == "think"]
+
+    def words_kept_whole(self):
+        """Fit turns as if their own words could not be cut."""
+        return patch.object(self.h, "quieter", side_effect=lambda head, limit=200, as_written=True: head)
+
+    def test_a_crowded_turns_own_words_give_way_before_its_pages_are_cut_to_a_few_characters(self):
+        # Twelve reads beside 4000 characters of the reviewer's own text. Beside the whole text the
+        # turn fits at two or three characters a page, with a note asking for fewer calls. Beside
+        # the text's start and end the same room holds 226 characters of each page and the note.
+        text = (WORDS * 60)[:4000]
+        with self.words_kept_whole():
+            messages, _ = self.cut_turn(12, 7444, text=text)
+        pages, notes = self.shortened_notes(messages)
+        self.assertEqual(([len(page["content"]) for page in pages][:10], len(notes)), ([3] * 10, 1))
+        messages, parts = self.cut_turn(12, 7444, text=text)
+        pages, notes = self.shortened_notes(messages)
+        self.assertEqual(parts, [{"part": "results", "bound": 338}])           # only the turn sent is traced
+        self.assertEqual([len(page["content"]) for page in pages], [226] * 12)
+        self.assertEqual([n for n, _ in notes], [0])
+        self.assertLess(len(messages[2]["content"]), 250)
+        self.assertTrue(text.startswith(messages[2]["content"][:80]) and text.endswith(messages[2]["content"][-80:]))
+
+    def test_words_that_give_way_keep_their_start_and_end_where_no_byte_more_fits(self):
+        # The twelve reads above in a byte less room: the pages that fit beside the words' start
+        # and end leave them no byte more, and the request still fits (cut_turn checks it).
+        text = (WORDS * 60)[:4000]
+        messages, parts = self.cut_turn(12, 7443, text=text)
+        self.assertEqual(parts, [{"part": "results", "bound": 338}])
+        self.assertEqual(messages[2]["content"], self.h.clip_bytes(text, 200))
+
+    def test_a_turn_whose_words_give_way_is_noted_where_it_is_beside_its_whole_words(self):
+        # Shorter words make room for a crowded turn's pages, but fewer calls would make room for
+        # the words as well, so it keeps the note even where its pages then show more than its
+        # extra calls cost. A turn that carries no note beside its whole words gets none.
+        text = (WORDS * 60)[:4000]
+        for reads, room, noted in ((12, 7444, True), (12, 10600, True), (5, 6000, True), (5, 6200, False), (3, 6000, False)):
+            with self.subTest(reads=reads, room=room):
+                with self.words_kept_whole():
+                    messages, _ = self.cut_turn(reads, room, text=text)
+                before = self.evidence_shown(messages[2:])[0]
+                self.assertEqual(bool(self.shortened_notes(messages)[1]), noted)
+                messages, _ = self.cut_turn(reads, room, text=text)
+                self.assertLess(len(messages[2]["content"]), 4000)              # the words gave way
+                self.assertGreater(self.evidence_shown(messages[2:])[0], 2 * before)
+                self.assertEqual(bool(self.shortened_notes(messages)[1]), noted)
+                if room == 10600:
+                    self.assertGreater(self.evidence_shown(messages[2:])[0], self.extra_calls_cost(messages[2:]))
+
+    def test_a_few_reads_beside_long_words_are_shown_whole_and_the_words_cut_no_further_than_they_need(self):
+        # A turn of up to three reads never carries a note, and long words took its room too: one
+        # read showed 16 characters of its page beside 4000 characters of text. The pages are shown
+        # whole instead, and the words keep all the room they leave.
+        words = (WORDS * 60)[:4000]
+        for reads, room, kind, few in ((1, 4420, "text", 16), (1, 4580, "thought", 24), (2, 4700, "text", 34),
+                                       (2, 4840, "thought", 30), (3, 7000, "text", 1659)):
+            with self.subTest(reads=reads, kind=kind):
+                with self.words_kept_whole():
+                    messages, _ = self.cut_turn(reads, room, **{kind: words})
+                self.assertEqual(sum(len(page["content"]) for page in self.shortened_notes(messages)[0]), few)
+                messages, parts = self.cut_turn(reads, room, **{kind: words})
+                sent = [m["content"] for m in messages[3:] if m["content"] != "noted"]
+                self.assertEqual(sent, [self.h.read_evidence(n, 0) for n in range(reads)])
+                self.assertEqual(parts, [])                                    # no result was cut
+                kept = max(map(len, self.own_words(messages[2])))
+                self.assertTrue(1000 < kept < 4000, kept)
+                head = dict(messages[2], content=words) if kind == "text" else dict(messages[2], tool_calls=[
+                    c if c["id"] != "t" else dict(c, function={"name": "think", "arguments": json.dumps({"thought": words})})
+                    for c in messages[2]["tool_calls"]])
+                self.assertEqual(messages[2], self.h.quieter(head, kept))
+                longer = messages[:2] + [self.h.quieter(head, kept + 1)] + messages[3:]
+                self.assertGreater(self.h.prompt_size(longer, []), room)
+
+    def test_a_turns_own_words_stay_whole_where_its_pages_show_as_much_as_cutting_them_would_free(self):
+        # Three reads beside 2650 characters of text: the pages show exactly what cutting the text
+        # would free, and it stays whole. Beside a character more of it they show less, and it
+        # gives way until the pages are whole.
+        for length, less in ((2650, 0), (2651, 1)):
+            with self.subTest(length=length):
+                text = (WORDS * 60)[:length]
+                with self.words_kept_whole():
+                    loud, _ = self.cut_turn(3, 6000, text=text)
+                freed = self.h.prompt_size([loud[2]], []) - self.h.prompt_size([self.h.quieter(loud[2])], [])
+                self.assertEqual((loud[2]["content"], self.evidence_shown(loud[2:])[0]), (text, freed - less))
+                messages, _ = self.cut_turn(3, 6000, text=text)
+                if less:
+                    self.assertEqual([m["content"] for m in messages[3:]], [self.h.read_evidence(n, 0) for n in range(3)])
+                    self.assertLess(len(messages[2]["content"]), 1000)
+                else:
+                    self.assertEqual(messages, loud)
+
+    def test_only_a_reviewers_reads_have_its_own_words_give_way_to_their_pages(self):
+        # Another agent's results are still cut before its words, and so are a reviewer's results
+        # that are not evidence. Where no cut of the results fits, the words still give way to
+        # their start and end, and the results are shown whole beside them.
+        text = (WORDS * 60)[:4000]
+        messages, parts = self.cut_turn(12, 7444, review=False, text=text)
+        self.assertEqual(([part["part"] for part in parts], messages[2]["content"]), (["results"], text))
+        messages, parts = self.cut_turn(0, 8700, others=12, text=text)
+        self.assertEqual(([part["part"] for part in parts], messages[2]["content"]), (["results"], text))
+        self.assertEqual([len(m["content"]) for m in messages[3:]], [204] * 12)
+        for review in (False, True):
+            messages, _ = self.cut_turn(0, 8600, others=12, review=review, text=text)
+            self.assertEqual(messages[2]["content"], self.h.clip_bytes(text, 200))
+            self.assertEqual([m["content"] for m in messages[3:]], ["entry\n" * 40] * 12)
+
+    def test_a_turns_own_words_give_way_only_where_that_shows_more_of_its_pages(self):
+        # A page that is whole beside a directory listing cut short has nothing to gain.
+        text = (WORDS * 60)[:4000]
+        self.budget.observations = [{"agent": "worker", "tool": "write_file", "arguments": "{}", "result": "wrote 2 characters"}]
+        self.enable_evidence()
+        page = self.h.read_evidence(0, 0)
+        calls = [{"id": "r", "type": "function", "function": {"name": "read_evidence", "arguments": '{"index": 0, "offset": 0}'}},
+                 {"id": "d", "type": "function", "function": {"name": "list_dir", "arguments": '{"path": "."}'}}]
+        turns = [{"role": "assistant", "content": text, "tool_calls": calls},
+                 {"role": "tool", "tool_call_id": "r", "content": page},
+                 {"role": "tool", "tool_call_id": "d", "content": "entry\n" * 400}]
+        room = self.h.prompt_size(turns, []) - 1500
+        token = self.h.EVIDENCE_PAGE.set((600, 512))
+        try:
+            fitted = self.h.fit_exchange(turns, lambda turn: self.h.prompt_size(turn, []) <= room)
+        finally:
+            self.h.EVIDENCE_PAGE.reset(token)
+        self.assertEqual(fitted[:2], turns[:2])                   # the text and the page, whole
+        self.assertIn("[context clipped]", fitted[2]["content"])
+
+    def test_a_turns_own_words_give_way_to_its_pages_and_not_to_a_file_read_beside_them(self):
+        # One read beside a 6000-byte read_file result and 4000 characters of text. Beside the whole
+        # text the page shows all but a byte of its evidence, and the file result is cut alike. The
+        # words give way for that byte, and the file result keeps what it had: refitting beside the
+        # text's start and end let it grow as well, to 5070 bytes, and cut the text to 200 characters.
+        h = self.h
+        self.budget.observations = [{"agent": "worker", "tool": "read_file", "arguments": json.dumps({"path": "f.txt"}),
+                                     "result": "".join(f"record 0 line {m}\n" for m in range(60))}]
+        self.enable_evidence()
+        page = h.read_evidence(0, 0)
+        text = ("The reviewer explains what it checks next. " * 100)[:4000]
+        listing = "".join(f"src/module_{n:04d}.py: def handler_{n}(request): return respond(request)\n" for n in range(100))[:6000]
+        turns = [{"role": "assistant", "content": text, "tool_calls": [
+            {"id": "r", "type": "function", "function": {"name": "read_evidence", "arguments": '{"index": 0, "offset": 0}'}},
+            {"id": "f", "type": "function", "function": {"name": "read_file", "arguments": '{"path": "big.txt"}'}}]},
+                 {"role": "tool", "tool_call_id": "r", "content": page}, {"role": "tool", "tool_call_id": "f", "content": listing}]
+        fits = lambda turn: h.prompt_size(turn, []) <= 7233                                   # noqa: E731
+        parts = []
+        token = h.EVIDENCE_PAGE.set((600, 512))
+        try:
+            with self.words_kept_whole():
+                loud = h.fit_exchange(turns, fits)
+            with patch.object(h, "trace", side_effect=lambda event, **data: parts.append(data)):
+                fitted = h.fit_exchange(turns, fits)
+        finally:
+            h.EVIDENCE_PAGE.reset(token)
+        self.assertEqual((loud[0]["content"], h.evidence_cost(page) - h.evidence_cost(loud[1]["content"])), (text, 1))
+        self.assertEqual(len(loud[2]["content"].encode("utf-8")), 1327)
+        self.assertEqual(fitted[1:], [turns[1], loud[2]])                 # the page whole, the file result as it was
+        self.assertEqual(fitted[0]["content"], h.clip_bytes(text, 3997))
+        self.assertTrue(fits(fitted))
+        self.assertEqual(parts, [{"part": "results", "bound": len(page.encode("utf-8"))}])   # the bound the page was cut to
+
+    def words_beside_a_file_read(self, size, *calls):
+        """A reviewer turn: 4000 characters of text beside a read, a `size`-byte read_file result and any
+        `calls`, each answered "noted". Returns the turn and the page the read shows."""
+        h = self.h
+        self.budget.observations = [{"agent": "worker", "tool": "read_file", "arguments": json.dumps({"path": "f.txt"}),
+                                     "result": "".join(f"record 0 line {m}\n" for m in range(60))}]
+        self.enable_evidence()
+        page = h.read_evidence(0, 0)
+        text = ("The reviewer explains what it checks next. " * 100)[:4000]
+        listing = "".join(f"src/module_{n:04d}.py: def handler_{n}(request): return respond(request)\n" for n in range(100))[:size]
+        turns = [{"role": "assistant", "content": text, "tool_calls": [
+            {"id": "r", "type": "function", "function": {"name": "read_evidence", "arguments": '{"index": 0, "offset": 0}'}},
+            {"id": "f", "type": "function", "function": {"name": "read_file", "arguments": '{"path": "big.txt"}'}}, *calls]},
+                 {"role": "tool", "tool_call_id": "r", "content": page}, {"role": "tool", "tool_call_id": "f", "content": listing}]
+        return turns + [{"role": "tool", "tool_call_id": c["id"], "content": "noted"} for c in calls], page
+
+    def test_a_turns_own_words_give_way_to_its_pages_and_not_to_a_file_read_that_fits_whole_beside_them(self):
+        # The same turn with a 2000-byte read_file result, in a room where the page and the file result
+        # both fit whole beside the text's start and end. The file result still keeps what it had beside
+        # the whole text, and the words the rest: sent whole, it took 682 characters of the text.
+        h = self.h
+        turns, page = self.words_beside_a_file_read(2000)
+        text = turns[0]["content"]
+        fits = lambda turn: h.prompt_size(turn, []) <= 7228                                   # noqa: E731
+        self.assertTrue(fits([h.quieter(turns[0])] + turns[1:]))         # whole results fit beside shorter words
+        parts = []
+        token = h.EVIDENCE_PAGE.set((600, 512))
+        try:
+            with self.words_kept_whole():
+                loud = h.fit_exchange(turns, fits)
+            with patch.object(h, "trace", side_effect=lambda event, **data: parts.append(data)):
+                fitted = h.fit_exchange(turns, fits)
+        finally:
+            h.EVIDENCE_PAGE.reset(token)
+        self.assertEqual(len(loud[2]["content"].encode("utf-8")), 1326)
+        self.assertEqual(fitted[1:], [turns[1], loud[2]])                 # the page whole, the file result as it was
+        self.assertEqual(fitted[0]["content"], h.clip_bytes(text, 3993))
+        self.assertTrue(fits(fitted))
+        self.assertEqual(parts, [{"part": "results", "bound": len(page.encode("utf-8"))}])
+
+    def test_words_that_give_way_are_sent_only_where_they_fit(self):
+        # with_words() reads the think calls again, deeper in the stack, where on Python 3.11 a call
+        # nested near the recursion limit can parse otherwise than it did. Whatever turn it gives, the
+        # turn sent fits: here it gives the words whole, which do not, and the turn measured beside
+        # the words' start and end is sent instead, its results traced once.
+        h = self.h
+        turns, page = self.words_beside_a_file_read(2000)
+        fits = lambda turn: h.prompt_size(turn, []) <= 7228                                   # noqa: E731
+        parts = []
+        token = h.EVIDENCE_PAGE.set((600, 512))
+        try:
+            with patch.object(h, "with_words", side_effect=lambda head, results, fits: [head] + results) as words:
+                with patch.object(h, "trace", side_effect=lambda event, **data: parts.append(data)):
+                    fitted = h.fit_exchange(turns, fits)
+        finally:
+            h.EVIDENCE_PAGE.reset(token)
+        self.assertEqual(words.call_count, 1)
+        self.assertFalse(fits([turns[0]] + fitted[1:]))
+        self.assertEqual(fitted[0], h.quieter(turns[0]))
+        self.assertTrue(fits(fitted))
+        self.assertEqual(parts, [{"part": "results", "bound": len(page.encode("utf-8"))}])
+
+    def test_words_that_give_way_are_measured_beside_a_think_call_as_the_model_wrote_it(self):
+        # The same turn with a short thought the model sent as \u escapes, which take more room in the
+        # request than the thought written again. The words keep nearly all of their characters,
+        # measured beside the call as written: measured beside it written again, they would not fit as
+        # sent, and only their start and end would.
+        h = self.h
+        arguments = json.dumps({"thought": "正在检查这一页的测试结果。" * 4})          # json.dumps writes \u escapes
+        think = {"id": "t", "type": "function", "function": {"name": "think", "arguments": arguments}}
+        turns, _ = self.words_beside_a_file_read(2000, think)
+        fits = lambda turn: h.prompt_size(turn, []) <= 7700                                   # noqa: E731
+        token = h.EVIDENCE_PAGE.set((600, 512))
+        try:
+            fitted = h.fit_exchange(turns, fits)
+        finally:
+            h.EVIDENCE_PAGE.reset(token)
+        self.assertTrue(fits(fitted))
+        self.assertEqual(fitted[0]["tool_calls"][2], think)
+        self.assertGreater(len(fitted[0]["content"]), 3900)
+
+    def test_a_turn_with_no_room_beside_its_whole_words_is_noted_only_by_what_its_pages_show(self):
+        # Five reads beside 8000 characters of text: beside the whole text no cut of the pages fits,
+        # so the words go to their start and end, as before, and the pages fit beside them showing
+        # more than the calls beyond three cost. That turn carries no note.
+        text = (WORDS * 120)[:8000]
+        messages, _ = self.cut_turn(5, 6000, text=text)
+        self.assertEqual(messages[2]["content"], self.h.clip_bytes(text, 200))
+        pages, notes = self.shortened_notes(messages)
+        self.assertTrue(all(page["next_offset"] is not None for page in pages))         # every page was cut
+        self.assertGreater(self.evidence_shown(messages[2:])[0], self.extra_calls_cost(messages[2:]))
+        self.assertEqual(notes, [])
+
+    def test_a_noted_turn_with_a_page_with_no_room_beside_its_whole_words_is_noted_by_what_its_pages_show(self):
+        # Five reads and an index page beside 4000 characters of text: beside the whole text the reads
+        # show a few characters each, noted, and the index page has no room, so the words go to their
+        # start and end, as before. Beside them the pages show more than the calls beyond three cost,
+        # and the turn carries no note: only a turn whose words gave way to the rule keeps it.
+        h = self.h
+        self.budget.observations = [{"agent": "worker", "tool": "read_file", "arguments": json.dumps({"path": f"f{n}.txt"}),
+                                     "result": "".join(f"record {n} line {m}\n" for m in range(60))} for n in range(6)]
+        self.enable_evidence()
+        text = (WORDS * 60)[:4000]
+        calls = [("read_evidence", {"index": n, "offset": 0}) for n in range(5)] + [("list_evidence", {"offset": 0})]
+        results = [getattr(h, name)(**arguments) for name, arguments in calls]
+        turns = [{"role": "assistant", "content": text, "tool_calls": [
+            {"id": f"c{n}", "type": "function", "function": {"name": name, "arguments": json.dumps(arguments)}}
+            for n, (name, arguments) in enumerate(calls)]}]
+        turns += [{"role": "tool", "tool_call_id": f"c{n}", "content": result} for n, result in enumerate(results)]
+        cut = [turns[0]] + [dict(m, content=h.shorten_result(m["content"], name, 100)) for m, (name, _) in zip(turns[1:], calls)]
+        room = h.prompt_size(cut, []) + 200
+        fits = lambda turn: h.prompt_size(turn, []) <= room                                   # noqa: E731
+        token = h.EVIDENCE_PAGE.set((600, 512))
+        try:
+            with self.words_kept_whole():
+                loud = h.fit_exchange(turns, fits)
+            fitted = h.fit_exchange(turns, fits)
+        finally:
+            h.EVIDENCE_PAGE.reset(token)
+        self.assertTrue(loud[-1]["content"].startswith(h.NO_ROOM), loud[-1]["content"][:80])
+        self.assertIn('"shortened"', loud[1]["content"])
+        self.assertEqual(fitted[0]["content"], h.clip_bytes(text, 200))
+        self.assertTrue(fits(fitted))
+        self.assertGreater(self.evidence_shown(fitted)[0], self.extra_calls_cost(fitted))
+        self.assertFalse(any('"shortened"' in m["content"] for m in fitted[1:]), [m["content"][:60] for m in fitted[1:]])
+
+    def test_a_noted_turn_whose_pages_are_whole_beside_shorter_words_names_none(self):
+        # Four reads of small records and two long listings beside 4000 characters of text: beside the
+        # whole text the pages are cut to a few characters and noted. Beside shorter words every page
+        # is whole, the listings stay cut as they were, and there is no page to name.
+        h = self.h
+        self.budget.observations = [{"agent": "worker", "tool": "write_file", "arguments": json.dumps({"path": f"f{n}.txt"}),
+                                     "result": "".join(f"line {m}\n" for m in range(30))} for n in range(4)]
+        self.enable_evidence()
+        text = (WORDS * 60)[:4000]
+        calls = [{"id": f"r{n}", "type": "function",
+                  "function": {"name": "read_evidence", "arguments": json.dumps({"index": n, "offset": 0})}} for n in range(4)]
+        calls += [{"id": f"d{n}", "type": "function", "function": {"name": "list_dir", "arguments": json.dumps({"path": f"d{n}"})}}
+                  for n in range(2)]
+        pages = [h.read_evidence(n, 0) for n in range(4)]
+        turns = [{"role": "assistant", "content": text, "tool_calls": calls}]
+        turns += [{"role": "tool", "tool_call_id": f"r{n}", "content": page} for n, page in enumerate(pages)]
+        turns += [{"role": "tool", "tool_call_id": f"d{n}", "content": "entry\n" * 600} for n in range(2)]
+        names = ["read_evidence"] * 4 + ["list_dir"] * 2
+        cut = [turns[0]] + [dict(m, content=h.shorten_result(m["content"], name, 95 if name != "list_dir" else 200))
+                            for m, name in zip(turns[1:], names)]
+        room = h.prompt_size(cut, []) + 200                                                   # a few characters a page, and a note
+        fits = lambda turn: h.prompt_size(turn, []) <= room                                   # noqa: E731
+        token = h.EVIDENCE_PAGE.set((600, 512))
+        try:
+            with self.words_kept_whole():
+                loud = h.fit_exchange(turns, fits)
+            fitted = h.fit_exchange(turns, fits)
+        finally:
+            h.EVIDENCE_PAGE.reset(token)
+        loud_pages = [json.loads(m["content"]) for m in loud[1:5]]
+        self.assertTrue(all(p["next_offset"] is not None for p in loud_pages) and "shortened" in loud_pages[0], loud_pages[0])
+        self.assertEqual([m["content"] for m in fitted[1:5]], pages)
+        self.assertEqual(fitted[5:], loud[5:])
+        self.assertTrue(fits(fitted))
+
+    def test_words_cut_to_fit_keep_a_thought_whole_where_it_fits_only_whole(self):
+        # Kept whole, a thought sheds clip_bytes' marker, so a turn can fit with it whole though not
+        # with it a byte shorter: 8000 characters of text and a thought of 2890 fit 6000 bytes with
+        # the thought whole and the text cut alike, and not with both cut at 2889. Beside a thought
+        # of 2893, 6007 bytes hold a byte more of the text than of the thought.
+        h = self.h
+        for length, room, limit in ((2890, 6000, 2890), (2893, 6007, 2894)):
+            head = {"role": "assistant", "content": ("The reviewer explains its plan. " * 400)[:8000], "tool_calls": [
+                {"id": "t", "type": "function", "function": {"name": "think",
+                                                             "arguments": json.dumps({"thought": ("Checking the page. " * 400)[:length]})}}]}
+            results = [{"role": "tool", "tool_call_id": "t", "content": "noted"}]
+            fits = lambda turn, room=room: h.prompt_size(turn, []) <= room                    # noqa: E731
+            with self.subTest(length=length):
+                self.assertFalse(fits([h.quieter(head, length - 1)] + results))
+                self.assertEqual(h.with_words(head, results, fits), [h.quieter(head, limit)] + results)
+                self.assertFalse(fits([h.quieter(head, limit + 1)] + results))
+
+    def test_a_reviewer_turn_without_evidence_is_fitted_as_another_agents_turn(self):
+        # Twelve file reads beside 4000 characters of text show the reviewer no evidence: its words
+        # have no page to give way to, and the turn is cut as outside a review, in as many tries.
+        h = self.h
+        calls = [{"id": f"f{n}", "type": "function", "function": {"name": "read_file", "arguments": json.dumps({"path": f"b{n}.txt"})}}
+                 for n in range(12)]
+        turns = [{"role": "assistant", "content": (WORDS * 60)[:4000], "tool_calls": calls}]
+        turns += [{"role": "tool", "tool_call_id": f"f{n}", "content": "".join(f"file {n} line {m}: some content here\n" for m in range(40))}
+                  for n in range(12)]
+        for room in (6000, 9000, 12000):
+            outcome = {}
+            for review in (None, (600, 512)):
+                tries = []
+
+                def fits(turn, room=room, tries=tries):
+                    tries.append(1)
+                    return h.prompt_size(turn, []) <= room
+                token = h.EVIDENCE_PAGE.set(review)
+                try:
+                    outcome[review] = h.fit_exchange(turns, fits), len(tries)
+                finally:
+                    h.EVIDENCE_PAGE.reset(token)
+            with self.subTest(room=room):
+                self.assertEqual(outcome[(600, 512)], outcome[None])
+
+    def test_reviewer_turns_keep_their_own_words_whole_unless_they_outweigh_the_evidence_beside_them(self):
+        # Random reviewer turns of reads, index pages and directory listings beside text and think
+        # thoughts, each fitted to a room where its pages show about what cutting its words would
+        # free. The words stay whole while the pages show at least that much, or would show no more
+        # beside shorter ones. Elsewhere the results are those that fit beside the words' start and
+        # end, noted if they were beside the whole words, and the words are cut no further than it
+        # takes to fit beside them. Where a page had no room beside the whole words, they are cut to
+        # their start and end, as before.
+        h, rnd = self.h, random.Random(21)
+        texts = [lambda n: f"wrote {n * 7} characters", lambda n: "é" * rnd.randrange(60, 900),
+                 lambda n: "".join(f"record {n} line {m}\n" for m in range(rnd.randrange(8, 90))),
+                 lambda n: "".join(f'"key {m}": "a\\\\b {n}"\n' for m in range(rnd.randrange(8, 70)))]
+        self.budget.observations = [{"agent": "worker", "tool": "read_file", "arguments": json.dumps({"path": f"f{n}.txt"}),
+                                     "result": texts[n % 4](n)} for n in range(32)]
+        self.enable_evidence()
+        records = [h.json_text(row) for row in self.budget.observations]
+
+        def said():                                                # some of a reviewer's own words
+            size = rnd.choice([120, 700, 2500, 5000])
+            return rnd.choice([(WORDS * 70)[:size], ("正在检查这一页的测试结果。\n" * 400)[:size // 3]])
+        cases = Counter()
+        for case in range(400):                                    # 64 turns, and more until each kind of fit has 3
+            if case >= 64 and len(cases) == 7 and min(cases.values()) >= 3:
+                break
+            whole_pages = case % 4 == 0                            # small pages, shown whole beside long listings
+            calls = [("read_evidence", {"index": (index := rnd.randrange(8) * 4 if whole_pages else rnd.randrange(32)),
+                                        "offset": 0 if whole_pages else rnd.choice([0, 0, rnd.randrange(len(records[index]))])})
+                     for _ in range(rnd.choice([1, 2] if whole_pages else [1, 1, 2, 3, 4, 6, 9, 12]))]
+            calls += [("list_evidence", {"offset": rnd.randrange(32)}) for _ in range(0 if whole_pages else rnd.choice([0, 0, 1]))]
+            calls += [("list_dir", {"path": f"d{n}"}) for n in range(rnd.choice([1, 2] if whole_pages else [0, 0, 1, 2]))]
+            calls += [("think", {"thought": said()}) for _ in range(rnd.choice([1, 1, 2] if whole_pages else [0, 1, 1, 2]))]
+            rnd.shuffle(calls)
+            results = [getattr(h, name)(**arguments) if name in h.EVIDENCE_TOOLS else "noted" if name == "think"
+                       else "entry\n" * (rnd.randrange(150, 400) if whole_pages else rnd.randrange(1, 120)) for name, arguments in calls]
+            text = said() if rnd.random() < 0.5 or "think" not in dict(calls) else None
+            head = {"role": "assistant", "content": text, "tool_calls": [
+                {"id": f"c{n}", "type": "function", "function": {"name": name, "arguments": json.dumps(arguments, ensure_ascii=False)}}
+                for n, (name, arguments) in enumerate(calls)]}
+            rest = [{"role": "tool", "tool_call_id": f"c{n}", "content": result} for n, result in enumerate(results)]
+            originals = [(n + 1, result) for n, ((name, _), result) in enumerate(zip(calls, results)) if name in h.EVIDENCE_TOOLS]
+            high = max(len(result.encode("utf-8")) for result in results)
+
+            def cut(bound, head=head, others=None, rest=rest, calls=calls):     # the turn as fit_exchange cuts it
+                return [head] + [dict(m, content=h.shorten_result(m["content"], name, bound if name in h.EVIDENCE_TOOLS
+                                                                  else max(bound if others is None else min(bound, others), 200)))
+                                 for m, (name, _) in zip(rest, calls)]
+
+            def shown(turn, originals=originals):
+                return sum(h.evidence_cost(turn[at]["content"]) for at, _ in originals)
+            freed = h.prompt_size([head], []) - h.prompt_size([h.quieter(head)], [])
+            low, top = 0, high                                     # about the bound at which the pages show as much
+            while top - low > 1:
+                middle = (low + top) // 2
+                low, top = (low, middle) if shown(cut(middle)) >= freed else (middle, top)
+            bound = rnd.randrange(250, high) if whole_pages else min(max(top + rnd.randrange(-60, 60), 1), high - 1)
+            room = h.prompt_size(cut(bound), []) + rnd.randrange(3 * len(calls))
+
+            def fits(candidate, room=room):
+                return h.prompt_size(candidate, []) <= room
+
+            def passed(head, crowded=False, others=None, cut=cut, originals=originals, high=high, fits=fits):   # beside these words
+                if fits(turn := cut(high, head, others)):          # the bound, and the turn
+                    return high, turn
+                best = self.largest_noted_bound(lambda bound: cut(bound, head, others), originals, high, fits, crowded)
+                return None if best is None else (best, h.with_shortened(cut(best, head, others), originals, crowded))
+            token = h.EVIDENCE_PAGE.set((600, 512))
+            try:
+                loud, fitted = passed(head), h.fit_exchange([head] + rest, fits)
+                paged = loud is not None and not any(m["content"].startswith(h.NO_ROOM) for m in loud[1][1:])
+                noted = paged and any(m["content"].startswith("{") and "shortened" in json.loads(m["content"]) for m in loud[1][1:])
+                # Beside shorter words the results that are not evidence keep what they had beside the whole words.
+                quiet = passed(h.quieter(head), noted, loud[0] if paged else None)
+            finally:
+                h.EVIDENCE_PAGE.reset(token)
+            with self.subTest(case=case, room=room, freed=freed):
+                if paged and (shown(loud[1]) >= freed or quiet is None or shown(quiet[1]) <= shown(loud[1])):
+                    self.assertEqual(fitted, loud[1])
+                    cases["whole, outweighed" if shown(loud[1]) >= freed else "whole, no page would show more"] += 1
+                elif paged:
+                    self.assertEqual(fitted[1:], quiet[1][1:])
+                    kept = max(len(words.encode("utf-8")) for words in self.own_words(fitted[0]))
+                    limits = [limit for limit in range(200, kept + 6) if h.quieter(head, limit) == fitted[0]]
+                    self.assertTrue(limits and fits(fitted), (kept, limits))
+                    longer = [limits[-1] + 1] + [len(words.encode("utf-8")) for words in self.own_words(head)]
+                    self.assertFalse(any(fits([h.quieter(head, limit)] + quiet[1][1:]) for limit in longer if limit > limits[-1]),
+                                     (kept, limits))                # no longer words fit, not even a word kept whole
+                    cases["cut, some kept" if limits[-1] > 250 else "cut to their start and end"] += 1
+                    cases["cut, noted" if noted else "cut, not noted"] += 1
+                elif quiet is not None:                            # a page with no room beside the whole words
+                    self.assertEqual(fitted, quiet[1])
+                    cases["cut for a page with no room"] += 1
+        self.assertTrue(len(cases) == 7 and min(cases.values()) >= 3, cases)
+
+    def test_a_noted_turns_first_three_reads_show_more_beside_the_same_long_words(self):
+        # The note asks a crowded turn for fewer calls because three show more. Twelve reads beside
+        # 5000 characters of text, which a page with no room cuts to its start and end, show 2566
+        # bytes of evidence and the note. The first three in the same room show 4362, the text cut
+        # no further than they need (on #21 they showed 297, beside the whole text).
+        h, text, pages = self.h, (WORDS * 70)[:5000], 4650
+        self.budget.observations = [{"agent": "worker", "tool": "read_file", "arguments": json.dumps({"path": f"f{n}.txt"}),
+                                     "result": "".join(f"record {n} line {m} check passed\n" for m in range(400))[:6000]}
+                                    for n in range(12)]
+        self.enable_evidence()
+        room = self.request_size([]) + pages + h.TURN_WORDS + h.page_overhead(3)      # a review's, with no summary
+        shown = {}
+        for reads in (12, 3):
+            messages, _, _ = self.fitted_turn([("read_evidence", {"index": n, "offset": 0}) for n in range(reads)],
+                                              room, share=(pages, pages // 3), text=text)
+            shown[reads] = (self.evidence_shown(messages[2:])[0], len(self.shortened_notes(messages)[1]),
+                            messages[2]["content"] == h.clip_bytes(text, 200))
+        self.assertEqual(shown[12], (2566, 1, True))
+        self.assertEqual(shown[3], (4362, 0, False))
+
+    def test_reviewers_with_long_words_beside_every_turn_finish(self):
+        # Three reads a turn beside thoughts of 3400 characters stopped at the step limit, and beside
+        # shorter or longer thoughts took up to 30 requests: the thoughts left the pages a few
+        # characters, which no note said. Twelve reads beside 5000 characters of text took 19.
+        def reviewed(records, lines, width, kind, length, task, answer, effort):
+            self.budget.observations = []
+            for n in range(records):
+                body = [f"tests/test_{n}_{m}.py passed" for m in range(lines)]
+                if n == records - 1:
+                    body[lines - 5] = f"tests/test_{n}_{lines - 5}.py FAILED"
+                self.budget.observations.append({"agent": "worker", "tool": "run_shell",
+                                                 "arguments": json.dumps({"command": f"pytest part {n}"}), "result": "\n".join(body)})
+            state = {"cursor": dict.fromkeys(range(records), 0), "seen": dict.fromkeys(range(records), ""), "requests": 0}
+
+            def model(messages, tools, max_tokens=4096, extras=None):
+                if messages[0]["content"].startswith("Summarise this agent transcript"):
+                    return self.h.Reply("SUMMARY: the records are being read page by page.", [])
+                state["requests"] += 1
+                newest = max(i for i, m in enumerate(messages) if m["role"] != "tool")
+                for page in (json.loads(m["content"]) for m in messages[newest + 1:] if m["content"].startswith('{"index"')):
+                    if page["offset"] == state["cursor"][page["index"]]:
+                        state["seen"][page["index"]] += page["content"]
+                        state["cursor"][page["index"]] = page["next_offset"]
+                unread = [n for n in sorted(state["cursor"]) if state["cursor"][n] is not None]
+                if not unread:
+                    return self.h.Reply("FAIL" if "FAILED" in state["seen"][records - 1] else "PASS", [])
+                calls = [{"id": f"read{state['requests']}-{n}", "name": "read_evidence",
+                          "arguments": json.dumps({"index": n, "offset": state["cursor"][n]})} for n in unread[:width]]
+                words = (f"Turn {state['requests']}. " + WORDS * 70)[:length]
+                if kind == "thought":
+                    calls.append({"id": f"t{state['requests']}", "name": "think", "arguments": json.dumps({"thought": words})})
+                return self.h.Reply("" if kind == "thought" else words, calls)
+            with patch.object(self.h, "call_model", side_effect=model):
+                verdict = self.h.review("T" * task, "A" * answer, effort)
+            return verdict.splitlines()[0], state["requests"]
+        for length in (3200, 3400, 3600):
+            for kind in ("text", "thought"):
+                with self.subTest(reads=3, length=length, kind=kind):
+                    verdict, requests = reviewed(3, 120, 3, kind, length, 1500, 1500, "max")
+                    self.assertEqual(verdict, "FAIL")
+                    self.assertLessEqual(requests, 9)                          # as beside no words at all
+        with self.subTest(reads=12):
+            verdict, requests = reviewed(12, 60, 12, "text", 5000, 1000, 600, "xhigh")
+            self.assertEqual(verdict, "FAIL")
+            self.assertLessEqual(requests, 5)
 
     def test_a_lone_index_entry_too_large_is_listed_narrower(self):
         self.budget.observations = [{"agent": "worker", "tool": "write_file",
