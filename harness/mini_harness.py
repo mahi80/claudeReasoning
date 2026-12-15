@@ -951,16 +951,20 @@ def fit_exchange(turns: list[dict], fits: Callable[[list[dict]], bool]) -> list[
             if shown(loud[1]) < prompt_size([head], []) - prompt_size([speaker], []):
                 quiet = shortened(speaker, crowded=loud[1] != cut(head, loud[0]), others=loud[0])
                 if quiet is not None and shown(quiet[1]) > shown(loud[1]):
-                    return with_words(head, sent(quiet)[1:], fits)
+                    fitted = with_words(head, sent(quiet)[1:], fits)
+                    # with_words() reads the think calls again, deeper in the stack: on Python 3.11 a
+                    # call nested near the recursion limit can then parse otherwise. Send its turn only
+                    # if it fits, and else this one, which does.
+                    return fitted if fits(fitted) else quiet[1]
         return sent(loud)
-    quiet = shortened(quieter(head))
+    quiet = shortened(quieter(head, as_written=False))
     if quiet is not None or loud is not None:
         return sent(quiet if quiet is not None else loud)
     if EVIDENCE_PAGE.get() is not None and any(names.get(i) in EVIDENCE_TOOLS for i in answers):
         # A reviewer turn with no room even for that keeps its calls and says which results had
         # none, rather than fold pages it never saw. Other agents fold, since rerunning their
         # tools could repeat side effects.
-        speaker = quieter(head)
+        speaker = quieter(head, as_written=False)
         noted = [speaker] + [
             dict(m, content=shorten_result(m["content"], names[i], 0) if names.get(i) in EVIDENCE_TOOLS
                  else f"{NO_ROOM} for this result; call it again with fewer calls beside it")
@@ -1156,18 +1160,26 @@ def own_words(head: dict) -> list[str]:
                     for c in head.get("tool_calls") or [] if c["function"]["name"] == "think"]
 
 
-def quieter(head: dict, limit: int = 200) -> dict:
+def quieter(head: dict, limit: int = 200, as_written: bool = True) -> dict:
     """The assistant turn with its own words cut to their start and end, at most `limit` bytes
     each: its text and the thought of each think call (see think_thought). A call whose thought
-    needs no cut is left as the model wrote it, and one cut keeps its other arguments."""
+    needs no cut is left as the model wrote it, and one cut keeps its other arguments unless they
+    are too deep to write again. Where the results, or a page among them, find no room beside the
+    whole words (not `as_written`), each think call is its thought alone, cut, so that a misnamed
+    key, other arguments or padding cannot keep the turn from fitting. A text or thought holding a
+    lone surrogate, which clip_bytes cannot cut, is left as it is, and so is that think call."""
     calls = []
     for c in head.get("tool_calls") or []:
         if c["function"]["name"] == "think":
             arguments, thought = think_thought(c["function"]["arguments"])
             try:
-                if len(thought.encode("utf-8")) > limit:
-                    c = dict(c, function=dict(c["function"], arguments=json_text(
-                        dict(arguments, thought=clip_bytes(thought, limit)))))
+                if not as_written or len(thought.encode("utf-8")) > limit:
+                    try:
+                        written = json_text(dict(arguments if as_written else {},
+                                                 thought=clip_bytes(thought, limit)))
+                    except RecursionError:            # arguments too deep to write again
+                        written = json_text({"thought": clip_bytes(thought, limit)})
+                    c = dict(c, function=dict(c["function"], arguments=written))
             except UnicodeError:                      # a lone surrogate: leave the call as it is
                 pass
         calls.append(c)
