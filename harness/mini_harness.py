@@ -647,6 +647,9 @@ def printable(text: str) -> str:
     return CONTROL.sub("", text.replace("\r\n", "\n").replace("\r", "\n"))
 
 
+TOO_DEEP = "ERROR: arguments are nested too deep. Send the call again with flatter arguments."
+
+
 def execute(call: dict, allowed: dict[str, Tool], seen: Counter) -> str:
     """Run one tool call. Every failure returns text the model can act on."""
     name, raw = call["name"], call["arguments"] or "{}"
@@ -658,6 +661,8 @@ def execute(call: dict, allowed: dict[str, Tool], seen: Counter) -> str:
             raise ValueError("arguments must be a JSON object")
     except ValueError as err:
         return f"ERROR: arguments are not valid JSON ({err}). Send the call again."
+    except RecursionError:                    # nested deeper than json.loads reaches on this stack
+        return TOO_DEEP
     t = allowed[name]
     fingerprint = name + hashlib.sha1(raw.encode()).hexdigest()
     seen[fingerprint] += 1
@@ -666,7 +671,11 @@ def execute(call: dict, allowed: dict[str, Tool], seen: Counter) -> str:
                 "Try a different approach or give your final answer.")
     time_left(120)
     # Keep shell approval with argv parsing to avoid a second parse changing execution mode.
-    if t.name != "run_shell" and not approved(t, args):
+    try:
+        refused = t.name != "run_shell" and not approved(t, args)
+    except RecursionError:                    # an approver writes them out to ask, which can take
+        return TOO_DEEP                       # more stack than reading them did
+    if refused:
         time_left(120)
         return denial(t)
     time_left(120)

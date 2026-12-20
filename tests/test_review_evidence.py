@@ -2665,6 +2665,58 @@ class ReviewEvidenceTests(unittest.TestCase):
         self.assertIn("characters clipped", row["result"])
         self.assertEqual(json.dumps(self.budget.observations), original)
 
+    def test_a_call_nested_too_deep_to_read_is_answered_not_raised(self):
+        # json.loads raises RecursionError, not ValueError, on arguments nested deeper than the stack
+        # holds: on Windows from about 990 levels on Python 3.11, and from about 9,600 levels of
+        # objects and 11,300 of arrays on 3.14. The call is answered with an error the model can act
+        # on, and is not counted as one that ran.
+        seen = Counter()
+        with self.nested_too_deep():
+            result = self.h.execute({"name": "read_file", "arguments": "[" * 1000}, self.h.REGISTRY, seen)
+        self.assertEqual(result, self.h.TOO_DEEP)
+        self.assertEqual(seen, Counter())
+
+    def test_a_run_goes_on_after_a_call_nested_too_deep_to_read(self):
+        # Raised out of execute(), the error ended the run, and a reviewer's ended the run it reviewed.
+        for agent, tool in (("main", "read_file"), ("reviewer", "read_evidence")):
+            with self.subTest(agent=agent):
+                replies = iter([self.h.Reply("", [{"id": "deep", "name": tool, "arguments": "[" * 1000}]),
+                                self.h.Reply("PASS", [])])
+                told = []
+
+                def model(messages, tools, max_tokens=4096, extras=None, replies=replies, told=told):
+                    told.extend(m["content"] for m in messages if m["role"] == "tool")
+                    return next(replies)
+                with self.nested_too_deep(), patch.object(self.h, "call_model", side_effect=model):
+                    if agent == "main":
+                        answer = self.h.run_agent("check it", "system", ["read_file"], effort="low")
+                    else:
+                        answer = self.h.review("T" * 100, "A" * 100, "xhigh")
+                self.assertEqual(answer, "PASS")
+                self.assertEqual(told, [self.h.TOO_DEEP])
+
+    def test_a_call_whose_arguments_its_approver_cannot_write_out_is_answered_not_raised(self):
+        # Arguments nested deep enough can parse and then not be written again, as every approver
+        # (app/server.py, code_cli.py, deliver.py) writes them to ask: on Windows, from about 10,400
+        # levels of arrays and 6,200 of objects on Python 3.14, whose json.dumps needs more stack than
+        # json.loads, and in the last level or two json.loads reads on 3.11, as an approver writes
+        # them a few frames deeper. The call does not run, is answered with an error, and is counted,
+        # as a denied call is.
+        ran, seen = [], Counter()
+        tool = self.h.Tool("demo__echo", "echo", {"type": "object"}, lambda **args: ran.append(args) or "ran",
+                           needs_approval=True, strict=False)          # as mcp_bridge registers a tool
+
+        def operator(name, args):                 # an approver, which writes the arguments out to ask
+            if "nested" in args:                  # and cannot, as json.dumps cannot where they are too deep
+                raise RecursionError("maximum recursion depth exceeded while encoding a JSON object")
+            return True
+        with patch.object(self.h, "AUTO_APPROVE", False), patch.object(self.h, "ask_operator", operator):
+            results = [self.h.execute({"name": "demo__echo", "arguments": arguments}, {"demo__echo": tool}, seen)
+                       for arguments in ('{"nested": [[1]]}', '{"flat": 1}')]
+        self.assertEqual(results, [self.h.TOO_DEEP, "ran"])
+        self.assertEqual(list(seen.values()), [1, 1])            # each call counted once, the refused one too
+        self.assertEqual(ran, [{"flat": 1}])
+
 
 if __name__ == "__main__":
     unittest.main()
