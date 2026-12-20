@@ -125,9 +125,10 @@ example. Add `--delivery evals/delivery.evals.json` to give the agent the `run_c
 tool with a `tests` check, which the last case, `make-tests-pass`, is written for: it
 measures whether the model can make a failing test suite pass when it can run the tests
 itself, the skill the delivery stages depend on. `--shard 0/2` and `--shard 1/2` split cases over two processes; use different
-workspace, trace and checkpoint paths for each process. Each run's workspace is retained
-under its output folder for inspection. Failed or stopped runs always fail grading,
-even if their files satisfy an artifact-only check. A run whose last independent review
+workspace, trace and checkpoint paths for each process. This runner reuses the workspace
+for each case, so only the last case's workspace remains; retain the report and trace for
+previous attempts. Failed or stopped runs always fail grading, even if their files
+satisfy an artifact-only check. A run whose last independent review
 could not fit the reviewer's context window counts as invalid, not failed: that limit
 is the harness's, not the model's.
 
@@ -197,12 +198,13 @@ Otherwise:
 pip install -r requirements.txt
 
 python tests/run_offline.py       # every suite below except the browser one, one result line per script
-python tests/test_harness.py      # 126 checks: tools, context, review evidence, MCP config, workers and budgets
-python tests/test_evals.py        # 7 checks: grading, failure scoring, effort comparison and --delivery
-python tests/test_eval_cases.py   # 51 checks: task graders, reference solutions and near-misses
-python tests/test_app.py          # 34 checks: chat UI, pod manager, approvals and budget deadlines
-python tests/test_delivery.py     # 70 checks: delivery config, guarded tools, ADR lint, gate and all five stages (needs git)
+python tests/test_harness.py      # tools, context, review evidence, MCP config, workers and budgets
+python tests/test_evals.py        # grading, failure scoring, effort comparison and --delivery
+python tests/test_eval_cases.py   # task graders, reference solutions and near-misses
+python tests/test_app.py          # chat UI, pod manager, approvals and budget deadlines
+python tests/test_delivery.py     # delivery config, guarded tools, ADR lint, gate and all five stages (needs git)
 python tests/run_offline.py coding code_cli coding_app integrations access process_runner
+python tests/run_offline.py review_evidence checkpoints eval_outcomes coding_cases pod_manager
 python tests/run_offline.py --browser  # browser flows, including skills, workers, approvals and coding outcomes
 ```
 
@@ -213,9 +215,9 @@ pull request and every push to `main` ([`.github/workflows/ci.yml`](.github/work
 the offline suites on Ubuntu with Python 3.11 and 3.14 and on Windows with Python 3.14,
 and the browser suite against the Chrome installed on the Ubuntu runner.
 
-The 288 non-browser checks passed locally on 28 November 2026 on Windows with Python
-3.11 and 3.14 and on Ubuntu 24.04 with Python 3.12, and the 22 browser checks passed in
-headless Chrome on Windows. Browser checks additionally need
+On 15 December 2026, at `1acd3c2`, the 16 offline scripts (783 checks) passed in CI on
+Ubuntu with Python 3.11 and 3.14 and on Windows with Python 3.14, and the 33 browser
+checks passed in headless Chrome on Ubuntu. Browser checks additionally need
 `pip install playwright` and installed Chrome or Chromium. Missing prerequisites produce
 a skip, not verification. If HTTPX rejects an IPv6 entry in your proxy exclusions, run
 local checks with `NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost` for that
