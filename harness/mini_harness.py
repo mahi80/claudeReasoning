@@ -12,6 +12,7 @@ import math
 import os
 import re
 import shlex
+import socket
 import subprocess
 import sys
 import threading
@@ -523,6 +524,36 @@ def is_sdk_timeout(err: BaseException) -> bool:
     return isinstance(err, APITimeoutError) or (httpx is not None and isinstance(err, httpx.TimeoutException))
 
 
+CLOSE_ENDS_READS = os.name == "nt"   # closing a socket ends a read another thread is blocked in
+
+
+def stream_breaker(stream) -> Callable[[], None]:
+    """What the call timer runs to end the calling thread's read of stream.
+
+    Closing the stream does that on Windows. On Linux it does not: the read waits for its own
+    timeout, up to one more call limit after the last chunk, and meanwhile the descriptor
+    number it still reads can pass to another connection, whose bytes a TLS read then takes.
+    Elsewhere the socket is shut down instead, which ends the read at once; the calling thread
+    closes the stream as the error unwinds it."""
+    response = getattr(stream, "response", None)
+    try:
+        sock = response.extensions["network_stream"].get_extra_info("socket")
+    except (AttributeError, KeyError, TypeError):
+        sock = None
+    if (CLOSE_ENDS_READS or not isinstance(sock, socket.socket)
+            or response.http_version not in ("HTTP/1.0", "HTTP/1.1")):   # HTTP/2 shares its socket
+        return stream.close
+
+    def shut_down() -> None:
+        if response.is_closed:          # the reply ended; the connection may serve another call
+            return
+        try:
+            socket.socket.shutdown(sock, socket.SHUT_RDWR)   # SSLSocket.shutdown would drop its TLS state
+        except OSError:                 # already closed by the calling thread
+            pass
+    return shut_down
+
+
 def call_model(messages: list[dict], tools: list[Tool], max_tokens: int = 4096,
                extras: dict | None = None) -> Reply:
     """One streamed completion.
@@ -556,9 +587,11 @@ def call_model(messages: list[dict], tools: list[Tool], max_tokens: int = 4096,
         request_timeout = time_left(CALL_TIMEOUT)      # shorter when the run's deadline is nearer
         sending = client.with_options(timeout=request_timeout, max_retries=0) if budget else client
         with sending.chat.completions.create(**kwargs) as stream:
+            end_read = stream_breaker(stream)
+
             def expire() -> None:
                 expired.set()
-                stream.close()
+                end_read()
             timer = threading.Timer(time_left(CALL_TIMEOUT), expire) if budget else None
             if timer:
                 timer.daemon = True
@@ -587,7 +620,8 @@ def call_model(messages: list[dict], tools: list[Tool], max_tokens: int = 4096,
                             slot["arguments"] += tc.function.arguments or ""
             except Exception as stream_error:
                 # The reply was complete, with only the usage chunk to come, when the timer
-                # closed the stream or the SDK's read timeout fired: keep the reply.
+                # ended the read, by shutting the socket down or on Windows closing the stream,
+                # or when the SDK's read timeout fired: keep the reply.
                 late = expired.is_set() or is_sdk_timeout(stream_error)
                 if isinstance(stream_error, BudgetExceeded) or not (finished and late):
                     raise
@@ -595,8 +629,9 @@ def call_model(messages: list[dict], tools: list[Tool], max_tokens: int = 4096,
                 if timer:
                     timer.cancel()
             if expired.is_set() and not finished:
-                # On Linux the closed stream can end without an error; a reply cut off
-                # part-way must not pass for a complete one.
+                # A body that runs to the end of the connection ends without an error when the
+                # timer shuts the socket down; a reply cut off part-way must not pass for a
+                # complete one.
                 raise TimeoutError(f"model call exceeded its {CALL_TIMEOUT:.0f}-second limit")
     except Exception as err:
         if budget:
@@ -615,9 +650,9 @@ def call_model(messages: list[dict], tools: list[Tool], max_tokens: int = 4096,
         ran_out = time.monotonic() - started >= request_timeout - min(1.0, request_timeout / 10)
         if expired.is_set() or (timed_out and ran_out):
             # Headers arrive at once when streaming, so a slow or stalled call ends here: as a
-            # read error on the stream the timer closed, or as the SDK's read timeout at the
-            # same limit. An earlier timeout, such as the system giving up on a connection,
-            # stays as the SDK reported it.
+            # read error once the timer has shut the socket down, or on Windows closed the
+            # stream, or as the SDK's read timeout at the same limit. An earlier timeout, such
+            # as the system giving up on a connection, stays as the SDK reported it.
             raise TimeoutError(f"model call exceeded its {CALL_TIMEOUT:.0f}-second limit "
                                f"({type(err).__name__})") from err
         raise

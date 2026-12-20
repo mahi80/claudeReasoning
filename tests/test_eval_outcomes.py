@@ -3,6 +3,8 @@ from __future__ import annotations
 import importlib
 import json
 import os
+import select
+import socket
 import subprocess
 import sys
 import tempfile
@@ -65,9 +67,45 @@ class TricklingModel(BaseHTTPRequestHandler):
             pass
 
 
+class StallsLate(BaseHTTPRequestHandler):
+    """A model server that streams a chunk every 0.1 s for 1.8 s and then nothing, as a pod that
+    stops part-way through a reply does. It notes when it began the reply and when it sees the
+    client hang up."""
+    protocol_version = "HTTP/1.1"        # chunked, as vLLM streams
+    release = threading.Event()
+    answered: list[float] = []
+    hung_up: list[float] = []
+
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Transfer-Encoding", "chunked")
+        self.end_headers()
+        chunk = {"id": "c", "object": "chat.completion.chunk", "created": 0, "model": "m",
+                 "choices": [{"index": 0, "delta": {"content": "."}, "finish_reason": None}]}
+        line = ("data: " + json.dumps(chunk) + "\n\n").encode()
+        start = time.monotonic()
+        self.answered.append(start)
+        try:
+            while time.monotonic() - start < 1.8:
+                self.wfile.write(b"%x\r\n%s\r\n" % (len(line), line))
+                self.wfile.flush()
+                time.sleep(0.1)
+            while not self.release.is_set():
+                if select.select([self.connection], [], [], 0.05)[0] and not self.connection.recv(1):
+                    break
+        except OSError:
+            pass
+        self.hung_up.append(time.monotonic())
+
+
 class EndsWhenClosed:
-    """A model stream that yields its chunks, then ends without an error once closed,
-    the way a socket closed from another thread can behave on Linux."""
+    """A model stream that yields its chunks, then ends without an error once closed, the
+    way a body that runs to the end of the connection ends when the call timer shuts it down."""
 
     def __init__(self, *chunks):
         self.chunks, self.closed = chunks, threading.Event()
@@ -124,6 +162,42 @@ class TimesOutAfter(EndsWhenClosed):
         else:
             time.sleep(self.after)
         raise self.error
+
+
+class ReadsSocket(EndsWhenClosed):
+    """A model stream that yields its chunks, then blocks reading a real socket, as httpx2 does,
+    until data, its end or an error. It has the response attributes the call timer looks at, and
+    notes whether the socket was still open when the read ended."""
+
+    def __init__(self, *chunks, closed=False):
+        super().__init__(*chunks)
+        self.sock, self.peer = socket.socketpair()
+        network = SimpleNamespace(get_extra_info=lambda name: self.sock if name == "socket" else None)
+        self.response = SimpleNamespace(extensions={"network_stream": network}, http_version="HTTP/1.1",
+                                        is_closed=closed)
+        self.ended = None                     # (seconds into the read, socket still open)
+        self.closer = None
+
+    def __exit__(self, *exc):                # the SDK's stream closes itself on leaving `with`
+        self.close()
+        return False
+
+    def close(self):
+        self.closer = self.closer or threading.current_thread()
+        self.closed.set()
+        self.sock.close()
+
+    def __iter__(self):
+        yield from self.chunks
+        self.sock.settimeout(5.0)
+        start = time.monotonic()
+        try:
+            data = self.sock.recv(1)
+        except OSError:
+            data = b""
+        self.ended = (time.monotonic() - start, self.sock.fileno() != -1)
+        if not data:
+            raise ConnectionResetError("stream ended")
 
 
 class Clock:
@@ -376,6 +450,103 @@ class EvalOutcomeTests(unittest.TestCase):
                     self.e.h.call_model([{"role": "user", "content": "fixture"}], [])
         finally:
             self.e.h.BUDGET.reset(token)
+
+    def serve(self, handler):
+        handler.release.clear()
+        handler.answered, handler.hung_up = [], []
+        server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        server.daemon_threads = True
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.addCleanup(handler.release.set)
+        model = OpenAI(base_url=f"http://127.0.0.1:{server.server_address[1]}/v1", api_key="EMPTY")
+        self.addCleanup(model.close)
+        return model
+
+    def call_stalling_late(self, call_timeout, run_seconds=None):
+        """call_model against StallsLate; returns its error and the seconds from the start of the
+        reply to the end of the call and to the server's notice of the hang-up."""
+        model = self.serve(StallsLate)
+        with patch.object(self.e.h, "RUN_MAX_SECONDS", run_seconds or self.e.h.RUN_MAX_SECONDS):
+            self.budget = self.e.h.RunBudget(self.e.h.EFFORTS["medium"])
+        token = self.e.h.BUDGET.set(self.budget)
+        try:
+            with patch.object(self.e.h, "client", model), patch.object(self.e.h, "CALL_TIMEOUT", call_timeout):
+                self.e.h.call_model([{"role": "user", "content": "fixture"}], [])
+        except Exception as err:
+            error = err
+        else:
+            self.fail("call_model returned a reply the server never finished")
+        finally:
+            self.e.h.BUDGET.reset(token)
+        ended = time.monotonic()
+        waited = ended + 2
+        while not StallsLate.hung_up and time.monotonic() < waited:
+            time.sleep(0.02)
+        # From the start of the reply, as the call's limit runs from its headers: a process's
+        # first request can take half a second to send (the SDK's platform probe on Windows).
+        start = StallsLate.answered[0]
+        return error, ended - start, (StallsLate.hung_up or [float("inf")])[0] - start
+
+    def test_stream_that_stalls_just_before_the_limit_ends_at_the_limit(self):
+        # Chunks for 1.8 s, then nothing. Each read may wait the whole 2-second limit, so only the
+        # call timer can end the call at 2 s. On Linux a socket closed under a blocked read does
+        # not end the read: the call ran on to about 3.8 s, and the server heard of it only then.
+        error, took, hung_up = self.call_stalling_late(2.0)
+        self.assertIsInstance(error, TimeoutError)
+        self.assertIn("exceeded its 2-second limit", str(error))
+        self.assertLess(took, 3.0)
+        self.assertLess(hung_up, 3.0)
+
+    def test_stream_that_stalls_just_before_the_run_deadline_stops_the_run_at_it(self):
+        error, took, hung_up = self.call_stalling_late(600.0, run_seconds=2.0)
+        self.assertIsInstance(error, self.e.h.BudgetExceeded)
+        self.assertEqual(self.budget.stopped, "time budget")
+        self.assertLess(took, 3.0)
+        self.assertLess(hung_up, 3.0)
+
+    @unittest.skipIf(os.name == "nt", "Windows ends a read when another thread closes its socket")
+    def test_call_timer_ends_a_blocked_read_without_closing_its_socket(self):
+        # Elsewhere a read blocked on a socket that another thread closes waits for its own
+        # timeout, and the descriptor number can meanwhile pass to another connection. The timer
+        # shuts the socket down instead: the read ends at once with its socket still open, and
+        # the calling thread closes the stream as the error unwinds it.
+        stream = ReadsSocket(chunk("partial"))
+        self.addCleanup(stream.peer.close)
+        with self.assertRaisesRegex(TimeoutError, "exceeded its 1-second limit"):
+            self.call_with(stream)
+        seconds, still_open = stream.ended
+        self.assertLess(seconds, 2.5)        # the read's own timeout is 5 s
+        self.assertTrue(still_open)
+        self.assertIs(stream.closer, threading.current_thread())
+
+    def test_call_timer_shuts_down_only_a_reply_still_streaming_over_http1(self):
+        with patch.object(self.e.h, "CLOSE_ENDS_READS", False):
+            streaming = ReadsSocket()
+            self.addCleanup(streaming.close)
+            self.addCleanup(streaming.peer.close)
+            self.e.h.stream_breaker(streaming)()
+            streaming.peer.settimeout(2.0)
+            self.assertEqual(streaming.peer.recv(1), b"")        # the server sees the hang-up
+            self.assertNotEqual(streaming.sock.fileno(), -1)     # left for the reader to close
+            # A reply that has ended may have handed its connection to another call.
+            ended = ReadsSocket(closed=True)
+            self.addCleanup(ended.close)
+            self.addCleanup(ended.peer.close)
+            self.e.h.stream_breaker(ended)()
+            ended.peer.settimeout(0.3)
+            with self.assertRaises(TimeoutError):
+                ended.peer.recv(1)
+            # An HTTP/2 connection carries other calls' streams; a stream without a socket can
+            # only be closed.
+            shared = ReadsSocket()
+            shared.response.http_version = "HTTP/2"
+            self.addCleanup(shared.close)
+            self.addCleanup(shared.peer.close)
+            self.assertEqual(self.e.h.stream_breaker(shared), shared.close)
+            plain = EndsWhenClosed()
+            self.assertEqual(self.e.h.stream_breaker(plain), plain.close)
 
     def test_call_timeout_must_be_a_positive_number(self):
         for value in (0.0, -1.0, float("nan"), float("inf"), 1e300):
