@@ -118,7 +118,7 @@ EVIDENCE_PAGE = contextvars.ContextVar("evidence_page", default=None)   # (three
 EVIDENCE_TURN = contextvars.ContextVar("evidence_turn", default=(1, 0, ()))  # (reads, words, other results' sizes)
 NO_ROOM = "ERROR: no room was left in this turn"
 EVIDENCE_TOOLS = ("list_evidence", "read_evidence")
-TURN_WORDS = 512        # request bytes of a reviewer turn's own words before its pages give way
+TURN_WORDS = 512        # request bytes of a reviewer turn's other calls and words' start and end before pages give way
 
 
 class BudgetExceeded(RuntimeError):
@@ -887,7 +887,9 @@ def fit_exchange(turns: list[dict], fits: Callable[[list[dict]], bool]) -> list[
     marked), then the turn's own text and think thoughts. During a review those give way before
     its pages where the pages show less evidence than cutting the words would free and would show
     more beside them, and a turn with more evidence calls than its room holds names the pages it
-    cut short (see with_shortened). None if even that cannot fit."""
+    cut short (see with_shortened). The reads were sized beside the words' start and end alone (see
+    _run_agent), so the rest of the words is weighed against pages that did not shrink for it. None
+    if even that cannot fit."""
     if fits(turns):
         return turns
     head, rest = dict(turns[0]), list(turns[1:])
@@ -1478,9 +1480,11 @@ def page_fits(text: str, tool_name: str) -> bool:
     reads, words, others = EVIDENCE_TURN.get()
     share = max(1, reads)
     # Up to three reads split the room kept for three, envelopes they leave unused included, less
-    # what the turn's own words and other calls add. Beside other results a read gets the common
-    # bound fit_exchange would cut the turn to: a smaller result is charged in full, a larger one
-    # only up to that bound. Every read keeps at least a third.
+    # what the turn's other calls add and its own words at their start and end (see _run_agent):
+    # whether the rest of the words gives way to the pages, or the pages to it, is fit_exchange's
+    # rule. Beside other results a read gets the common bound fit_exchange would cut the turn to: a
+    # smaller result is charged in full, a larger one only up to that bound. Every read keeps at
+    # least a third.
     room = pages + page_overhead(3) - page_overhead(share) - max(0, words - TURN_WORDS)
     if others:
         budget, high = 0, max(room, 0) + 1
@@ -1669,8 +1673,9 @@ def review(task: str, answer: str, effort: str) -> str:
                 f"\n\n[Runtime-observed tool activity]\n{activity}")
 
     # Fit the brief and the evidence reads to the room this reviewer really has: its request
-    # limit at this effort, minus its fixed prompt, its own words, three reads' calls and
-    # envelopes, and the start and end of the summary of pages already read. The brief takes at
+    # limit at this effort, minus its fixed prompt, the start and end of its own words, three
+    # reads' calls and envelopes, and the start and end of the summary of pages already read. The
+    # rest of its words competes with the pages, as fit_exchange's rule decides. The brief takes at
     # most half of that room and the rest holds three pages; one or two reads in a turn share
     # it, and every read gets at least a third.
     level = EFFORTS[effort]
@@ -1839,14 +1844,17 @@ def _run_agent(task: str, system: str, tool_names: list[str], label: str,
                 continue
             token = None
             if group is reads:
-                # What the turn adds besides its reads: its text, every other call and envelope, the
-                # think results; the other results' sizes are charged by page_fits.
+                # What the turn adds besides its reads: every other call and envelope, the think
+                # results, and its text and thoughts as quieter() cuts them, to their start and end.
+                # The rest of the words is not charged here: fit_exchange keeps it where the pages
+                # beside it show as much as cutting it would free, and cuts it where they show less.
+                # The other results' sizes are charged by page_fits.
                 thinks = [i for i in others if calls[i]["name"] == "think"]
-                words = prompt_size([{"role": "assistant", "content": text or None, "tool_calls": [
+                words = prompt_size([quieter({"role": "assistant", "content": text or None, "tool_calls": [
                     {"id": calls[i]["id"], "type": "function",
                      "function": {"name": calls[i]["name"], "arguments": calls[i]["arguments"]}}
-                    for i in others]}] + [{"role": "tool", "tool_call_id": calls[i]["id"],
-                                           "content": outcomes[i][0] if i in thinks else ""} for i in others], [])
+                    for i in others]})] + [{"role": "tool", "tool_call_id": calls[i]["id"],
+                                            "content": outcomes[i][0] if i in thinks else ""} for i in others], [])
                 sizes = tuple(len(json.dumps(outcomes[i][0])) - 2 for i in others if i not in thinks)
                 token = EVIDENCE_TURN.set((len(reads), words, sizes))
             try:
