@@ -198,7 +198,8 @@ class Connector:
                     raise Refused("a closing keyword names an issue outside the configured project ("
                                   + ", ".join(sorted(set(foreign)))[:200] + "); refer to it without the keyword")
             result = getattr(self, self.service)(operation, resource, args)
-            if operation == "read_file" and isinstance(result, dict) and result.get("encoding") == "base64":
+            # list_files on a GitHub file path returns the file itself, so it is decoded and redacted the same way
+            if operation in {"read_file", "list_files"} and isinstance(result, dict) and result.get("encoding") == "base64":
                 result = {**result, "content": base64.b64decode(result["content"]).decode("utf-8", errors="replace"),
                           "encoding": "utf-8"}
             text = json.dumps(result, ensure_ascii=True) if not isinstance(result, str) else result

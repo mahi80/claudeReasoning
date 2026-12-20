@@ -244,6 +244,19 @@ class IntegrationTests(unittest.TestCase):
             self.assertEqual(result["content"], "print('hello')\n")
             self.assertEqual(result["encoding"], "utf-8")
 
+    def test_github_list_files_on_a_file_path_is_decoded_and_redacted_like_read_file(self):
+        content = base64.b64encode(b"token = 'test-github-secret'\n").decode()
+        self.response = lambda request: httpx.Response(200, json={"type": "file", "path": "src/app.py",
+                                                                  "encoding": "base64", "content": content})
+        for operation in ("read_file", "list_files"):
+            with self.subTest(operation=operation):
+                result = json.loads(self.execute("github", operation))
+                self.assertEqual((result["content"], result["encoding"]), ("token = '[redacted]'\n", "utf-8"))
+        listing = [{"type": "file", "name": "app.py", "path": "src/app.py"}]
+        self.response = lambda request: httpx.Response(200, json=listing)
+        arguments = self.arguments("github", "list_files") | {"path": "src"}
+        self.assertEqual(json.loads(self.execute("github", "list_files", arguments)), listing)
+
     def test_pagination_is_passed_to_each_provider(self):
         for service in ("github", "gitlab"):
             self.execute(service, "request_diff")
