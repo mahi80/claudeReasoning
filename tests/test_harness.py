@@ -188,6 +188,48 @@ with patch.object(h.process_runner, "run") as invoked:
               parsed.call_count == 1 and invoked.call_args.args[0] == safe_args
               and invoked.call_args.kwargs["shell"] is False)
 
+# run_shell reads a command's output as UTF-8 and write_file writes UTF-8, so a Python child runs
+# in UTF-8 mode, not in Windows' code page: what it prints, what its own Python child prints to it
+# and the files it reads with open() are all UTF-8. The programs are ASCII, as a shell may read
+# its command line in any encoding.
+h.write_file("encodings/child.py", "print('caf\\u00e9')\n")
+h.write_file("encodings/parent.py", "import subprocess, sys\n"
+             "run = subprocess.run([sys.executable, 'encodings/child.py'], capture_output=True, text=True)\n"
+             "sys.exit(0 if run.stdout == 'caf\\u00e9\\n' else 'got ' + ascii(run.stdout))\n")
+h.write_file("encodings/quoted.txt", "say “hi”\n")      # U+201D is E2 80 9D in UTF-8; cp1252 has no 9D
+h.write_file("encodings/read.py", "import sys\ntext = open('encodings/quoted.txt').read()\n"
+             "sys.exit(0 if text == 'say \\u201chi\\u201d\\n' else 'read ' + ascii(text))\n")
+with patch.object(h, "ask_operator", return_value=True):
+    accented = h.run_shell(f'"{sys.executable}" -c "print(\'caf\' + chr(233))"')
+    nested = h.run_shell(f'"{sys.executable}" encodings/parent.py')
+    quoted = h.run_shell(f'"{sys.executable}" encodings/read.py')
+check("run_shell shows a Python child's accented output as it printed it",
+      accented.startswith("exit=0") and "caf" + chr(233) in accented, ascii(accented))
+check("a Python child of run_shell reads its own Python child's accented output as printed",
+      nested.startswith("exit=0"), ascii(nested))
+check("a Python child of run_shell reads a file from write_file with open()'s default encoding",
+      quoted.startswith("exit=0"), ascii(quoted))
+
+# On Linux a file name need not be UTF-8. UTF-8 mode keeps surrogateescape on a Python child's
+# standard output, as Python's default in these environments does, so printing such a name shows
+# U+FFFD instead of raising UnicodeEncodeError. A Windows file name is always Unicode.
+odd = os.fsencode(str(h.WORKSPACE / "odd-names"))
+if os.name == "nt":
+    print("SKIP run_shell shows a file name that is not UTF-8: Windows file names are always Unicode")
+else:
+    try:
+        os.mkdir(odd)
+        open(odd + b"/caf\xe9.txt", "wb").close()
+    except OSError as err:              # macOS, for one, refuses such a name
+        print(f"SKIP run_shell shows a file name that is not UTF-8: {err}")
+    else:
+        h.write_file("encodings/names.py", "import os\nfor name in os.listdir('odd-names'):\n    print(name)\n")
+        with patch.object(h, "ask_operator", return_value=True):
+            listed = h.run_shell(f'"{sys.executable}" encodings/names.py')
+        os.remove(odd + b"/caf\xe9.txt")
+        check("run_shell shows a file name that is not UTF-8 as a Python child printed it",
+              listed == "exit=0\ncaf\ufffd.txt\n", ascii(listed))
+
 outside = tmp / "outside"
 outside.mkdir()
 (outside / "secret.txt").write_text("outside marker")

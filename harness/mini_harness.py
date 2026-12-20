@@ -427,7 +427,8 @@ def shell_argv(command: str) -> list[str]:
       "and literal workspace paths run without a shell; anything else needs approval.",
       obj(command="The command line to run"), needs_approval=True)
 def run_shell(command: str) -> str:
-    env = {"PATH": os.environ.get("PATH", ""), "HOME": str(WORKSPACE)}   # no secrets
+    env = {"PATH": os.environ.get("PATH", ""), "HOME": str(WORKSPACE),   # no secrets
+           "PYTHONUTF8": "1"}   # Python children use UTF-8, as process_runner and the file tools do
     args = read_only_args(command)
     if args is None and not (AUTO_APPROVE or ask_operator("run_shell", {"command": command})):
         return denial(REGISTRY["run_shell"])
