@@ -972,7 +972,7 @@ class ReviewEvidenceTests(unittest.TestCase):
                         fitted = h.fit_exchange(turns, lambda turn: h.prompt_size(turn, []) <= 3000)
                 finally:
                     h.EVIDENCE_PAGE.reset(token)
-                self.assertEqual(parts, [{"part": "noted"}])
+                self.assertEqual(parts, [{"part": "noted"}, {"part": "words", "bound": 200}])
                 self.assertEqual([c["id"] for c in fitted[0]["tool_calls"]], [c["id"] for c in calls])
                 self.assertEqual(fitted[0]["tool_calls"][0]["function"]["arguments"], written)
 
@@ -1314,6 +1314,38 @@ class ReviewEvidenceTests(unittest.TestCase):
         self.assertEqual([n for n, page in enumerate(pages) if "dropped" in page], [0])
         self.assertEqual(notes, [])
         self.assertEqual([(page["next_offset"], len(page["content"])) for page in pages], [(20, 20)] * 6)  # every page was cut
+
+    def test_a_last_resort_traces_the_turns_words_only_where_it_cuts_its_text(self):
+        # Three reads and six directory listings beside a think call with a long thought, in a room that
+        # holds the reads alone: the last resort keeps them and drops the other calls, the think call
+        # among them, as its event counts. Beside a short text it cuts no word it keeps, so no words event
+        # follows; beside a long one it cuts the text to its start and end.
+        h = self.h
+        self.budget.observations = [{"agent": "worker", "tool": "read_file", "arguments": json.dumps({"path": f"f{n}.txt"}),
+                                     "result": "".join(f"record {n} line {m}\n" for m in range(60))} for n in range(3)]
+        self.enable_evidence()
+        calls = [{"id": "t", "type": "function", "function": {"name": "think", "arguments": json.dumps(
+            {"thought": "Read the next pages, then compare them with the task. " * 6})}}]
+        calls += [{"id": f"r{n}", "type": "function", "function": {
+            "name": "read_evidence", "arguments": json.dumps({"index": n, "offset": 0})}} for n in range(3)]
+        calls += [{"id": f"d{n}", "type": "function", "function": {
+            "name": "list_dir", "arguments": json.dumps({"path": f"d{n}"})}} for n in range(6)]
+        for text, words in (("Reading on.", []), ((WORDS * 20)[:1000], [{"part": "words", "bound": 200}])):
+            with self.subTest(text=len(text)):
+                turns = [{"role": "assistant", "content": text, "tool_calls": calls},
+                         {"role": "tool", "tool_call_id": "t", "content": "noted"}]
+                turns += [{"role": "tool", "tool_call_id": f"r{n}", "content": h.read_evidence(n, 0)} for n in range(3)]
+                turns += [{"role": "tool", "tool_call_id": f"d{n}", "content": "entry\n" * 333} for n in range(6)]
+                parts = []
+                token = h.EVIDENCE_PAGE.set((600, 512))
+                try:
+                    with patch.object(h, "trace", side_effect=lambda event, **data: parts.append(data)):
+                        fitted = h.fit_exchange(turns, lambda turn: h.prompt_size(turn, []) <= 1900)
+                finally:
+                    h.EVIDENCE_PAGE.reset(token)
+                self.assertEqual([c["id"] for c in fitted[0]["tool_calls"]], ["r0", "r1", "r2"])
+                self.assertEqual(fitted[0]["content"], h.clip_bytes(text, 200))
+                self.assertEqual(parts, [{"part": "evidence only", "kept": 3, "dropped": 7}] + words)
 
     def test_a_crowded_reviewer_that_reads_on_with_fewer_calls_finishes(self):
         # Sixteen long records read sixteen at a time are cut to a few characters a page, dropping
@@ -1898,7 +1930,8 @@ class ReviewEvidenceTests(unittest.TestCase):
         self.assertEqual(([len(page["content"]) for page in pages][:10], len(notes)), ([3] * 10, 1))
         messages, parts = self.cut_turn(12, 7444, text=text)
         pages, notes = self.shortened_notes(messages)
-        self.assertEqual(parts, [{"part": "results", "bound": 338}])           # only the turn sent is traced
+        self.assertEqual(parts, [{"part": "results", "bound": 338},            # only the turn sent is traced
+                                 {"part": "words", "bound": len(messages[2]["content"])}])
         self.assertEqual([len(page["content"]) for page in pages], [226] * 12)
         self.assertEqual([n for n, _ in notes], [0])
         self.assertLess(len(messages[2]["content"]), 250)
@@ -1909,7 +1942,7 @@ class ReviewEvidenceTests(unittest.TestCase):
         # and end leave them no byte more, and the request still fits (cut_turn checks it).
         text = (WORDS * 60)[:4000]
         messages, parts = self.cut_turn(12, 7443, text=text)
-        self.assertEqual(parts, [{"part": "results", "bound": 338}])
+        self.assertEqual(parts, [{"part": "results", "bound": 338}, {"part": "words", "bound": 200}])
         self.assertEqual(messages[2]["content"], self.h.clip_bytes(text, 200))
 
     def test_a_turn_whose_words_give_way_is_noted_where_it_is_beside_its_whole_words(self):
@@ -1944,9 +1977,9 @@ class ReviewEvidenceTests(unittest.TestCase):
                 messages, parts = self.cut_turn(reads, room, **{kind: words})
                 sent = [m["content"] for m in messages[3:] if m["content"] != "noted"]
                 self.assertEqual(sent, [self.h.read_evidence(n, 0) for n in range(reads)])
-                self.assertEqual(parts, [])                                    # no result was cut
                 kept = max(map(len, self.own_words(messages[2])))
                 self.assertTrue(1000 < kept < 4000, kept)
+                self.assertEqual(parts, [{"part": "words", "bound": kept}])   # no result was cut, only the words
                 head = dict(messages[2], content=words) if kind == "text" else dict(messages[2], tool_calls=[
                     c if c["id"] != "t" else dict(c, function={"name": "think", "arguments": json.dumps({"thought": words})})
                     for c in messages[2]["tool_calls"]])
@@ -1974,8 +2007,8 @@ class ReviewEvidenceTests(unittest.TestCase):
 
     def test_only_a_reviewers_reads_have_its_own_words_give_way_to_their_pages(self):
         # Another agent's results are still cut before its words, and so are a reviewer's results
-        # that are not evidence. Where no cut of the results fits, the words still give way to
-        # their start and end, and the results are shown whole beside them.
+        # that are not evidence. Where no cut of the results fits, the words still give way, and
+        # the results are shown whole beside them, the words keeping the room the results leave.
         text = (WORDS * 60)[:4000]
         messages, parts = self.cut_turn(12, 7444, review=False, text=text)
         self.assertEqual(([part["part"] for part in parts], messages[2]["content"]), (["results"], text))
@@ -1983,9 +2016,14 @@ class ReviewEvidenceTests(unittest.TestCase):
         self.assertEqual(([part["part"] for part in parts], messages[2]["content"]), (["results"], text))
         self.assertEqual([len(m["content"]) for m in messages[3:]], [204] * 12)
         for review in (False, True):
-            messages, _ = self.cut_turn(0, 8600, others=12, review=review, text=text)
-            self.assertEqual(messages[2]["content"], self.h.clip_bytes(text, 200))
+            messages, parts = self.cut_turn(0, 8600, others=12, review=review, text=text)
             self.assertEqual([m["content"] for m in messages[3:]], ["entry\n" * 40] * 12)
+            head, kept = dict(messages[2], content=text), len(messages[2]["content"])
+            self.assertTrue(200 < kept < 4000, kept)
+            self.assertEqual(messages[2], self.h.quieter(head, kept, as_written=False))
+            longer = messages[:2] + [self.h.quieter(head, kept + 1, as_written=False)] + messages[3:]
+            self.assertGreater(self.h.prompt_size(longer, []), 8600)
+            self.assertEqual(parts, [{"part": "words", "bound": kept}])
 
     def test_a_turns_own_words_give_way_only_where_that_shows_more_of_its_pages(self):
         # A page that is whole beside a directory listing cut short has nothing to gain.
@@ -2038,7 +2076,8 @@ class ReviewEvidenceTests(unittest.TestCase):
         self.assertEqual(fitted[1:], [turns[1], loud[2]])                 # the page whole, the file result as it was
         self.assertEqual(fitted[0]["content"], h.clip_bytes(text, 3997))
         self.assertTrue(fits(fitted))
-        self.assertEqual(parts, [{"part": "results", "bound": len(page.encode("utf-8"))}])   # the bound the page was cut to
+        self.assertEqual(parts, [{"part": "results", "bound": len(page.encode("utf-8"))},    # the bound the page was cut to
+                                 {"part": "words", "bound": 3997}])
 
     def words_beside_a_file_read(self, size, *calls):
         """A reviewer turn: 4000 characters of text beside a read, a `size`-byte read_file result and any
@@ -2078,7 +2117,7 @@ class ReviewEvidenceTests(unittest.TestCase):
         self.assertEqual(fitted[1:], [turns[1], loud[2]])                 # the page whole, the file result as it was
         self.assertEqual(fitted[0]["content"], h.clip_bytes(text, 3993))
         self.assertTrue(fits(fitted))
-        self.assertEqual(parts, [{"part": "results", "bound": len(page.encode("utf-8"))}])
+        self.assertEqual(parts, [{"part": "results", "bound": len(page.encode("utf-8"))}, {"part": "words", "bound": 3993}])
 
     def test_words_that_give_way_are_sent_only_where_they_fit(self):
         # with_words() reads the think calls again, deeper in the stack, where on Python 3.11 a call
@@ -2091,7 +2130,7 @@ class ReviewEvidenceTests(unittest.TestCase):
         parts = []
         token = h.EVIDENCE_PAGE.set((600, 512))
         try:
-            with patch.object(h, "with_words", side_effect=lambda head, results, fits: [head] + results) as words:
+            with patch.object(h, "with_words", side_effect=lambda head, results, fits: (10 ** 9, [head] + results)) as words:
                 with patch.object(h, "trace", side_effect=lambda event, **data: parts.append(data)):
                     fitted = h.fit_exchange(turns, fits)
         finally:
@@ -2100,7 +2139,7 @@ class ReviewEvidenceTests(unittest.TestCase):
         self.assertFalse(fits([turns[0]] + fitted[1:]))
         self.assertEqual(fitted[0], h.quieter(turns[0]))
         self.assertTrue(fits(fitted))
-        self.assertEqual(parts, [{"part": "results", "bound": len(page.encode("utf-8"))}])
+        self.assertEqual(parts, [{"part": "results", "bound": len(page.encode("utf-8"))}, {"part": "words", "bound": 200}])
 
     def test_words_that_give_way_are_measured_beside_a_think_call_as_the_model_wrote_it(self):
         # The same turn with a short thought the model sent as \u escapes, which take more room in the
@@ -2126,7 +2165,9 @@ class ReviewEvidenceTests(unittest.TestCase):
         # so the words go to their start and end, as before, and the pages fit beside them showing
         # more than the calls beyond three cost. That turn carries no note.
         text = (WORDS * 120)[:8000]
-        messages, _ = self.cut_turn(5, 6000, text=text)
+        messages, parts = self.cut_turn(5, 6000, text=text)
+        self.assertEqual([part["part"] for part in parts], ["results", "words"])
+        self.assertEqual(parts[-1], {"part": "words", "bound": 200})
         self.assertEqual(messages[2]["content"], self.h.clip_bytes(text, 200))
         pages, notes = self.shortened_notes(messages)
         self.assertTrue(all(page["next_offset"] is not None for page in pages))         # every page was cut
@@ -2205,18 +2246,98 @@ class ReviewEvidenceTests(unittest.TestCase):
         # Kept whole, a thought sheds clip_bytes' marker, so a turn can fit with it whole though not
         # with it a byte shorter: 8000 characters of text and a thought of 2890 fit 6000 bytes with
         # the thought whole and the text cut alike, and not with both cut at 2889. Beside a thought
-        # of 2893, 6007 bytes hold a byte more of the text than of the thought.
+        # of 2893, 6007 bytes hold a byte more of the text than of the thought. Where the think call
+        # is sent as its thought alone (not as_written), so is it tried at the thought's own length:
+        # as written, its other arguments would take the room the whole thought fits in.
         h = self.h
-        for length, room, limit in ((2890, 6000, 2890), (2893, 6007, 2894)):
+        for length, room, limit, as_written in ((2890, 6000, 2890, True), (2893, 6007, 2894, True), (2890, 6000, 2890, False)):
+            arguments = {"thought": ("Checking the page. " * 400)[:length]}
+            if not as_written:
+                arguments["plan"] = "read the next page"
             head = {"role": "assistant", "content": ("The reviewer explains its plan. " * 400)[:8000], "tool_calls": [
-                {"id": "t", "type": "function", "function": {"name": "think",
-                                                             "arguments": json.dumps({"thought": ("Checking the page. " * 400)[:length]})}}]}
+                {"id": "t", "type": "function", "function": {"name": "think", "arguments": json.dumps(arguments)}}]}
             results = [{"role": "tool", "tool_call_id": "t", "content": "noted"}]
             fits = lambda turn, room=room: h.prompt_size(turn, []) <= room                    # noqa: E731
-            with self.subTest(length=length):
-                self.assertFalse(fits([h.quieter(head, length - 1)] + results))
-                self.assertEqual(h.with_words(head, results, fits), [h.quieter(head, limit)] + results)
-                self.assertFalse(fits([h.quieter(head, limit + 1)] + results))
+            with self.subTest(length=length, as_written=as_written):
+                self.assertFalse(fits([h.quieter(head, length - 1, as_written)] + results))
+                self.assertEqual(h.with_words(head, results, fits, as_written),
+                                 (limit, [h.quieter(head, limit, as_written)] + results))
+                self.assertFalse(fits([h.quieter(head, limit + 1, as_written)] + results))
+                self.assertEqual(fits([h.quieter(head, limit)] + results), as_written)
+
+    def test_a_fit_that_cuts_the_turns_own_words_traces_the_limit_it_cut_them_to(self):
+        # However the words give way, to the pages or, where no cut of the results fits beside them
+        # whole, to what the results leave, the trace says so after the results' bound, if any: the
+        # turn sent holds them as quieter() cuts them to that limit. These turns have no think call,
+        # so where the text is kept whole the words are not traced. With every word whole, the words
+        # are traced only where a think call the turn keeps is sent otherwise than the model wrote
+        # it, as when the call is written again as its thought alone.
+        text = (WORDS * 60)[:4000]
+        for reads, room, others, review, cut in ((3, 7000, 0, True, False), (12, 7444, 0, True, True), (0, 8600, 12, True, False),
+                                                (0, 8600, 12, False, False), (12, 7444, 0, False, True)):
+            with self.subTest(reads=reads, room=room, others=others, review=review):
+                messages, parts = self.cut_turn(reads, room, others, review, text=text)
+                if messages[2]["content"] == text:
+                    self.assertEqual([part["part"] for part in parts], ["results"])
+                else:
+                    self.assertEqual([part["part"] for part in parts], ["results"] * cut + ["words"])
+                    self.assertEqual(messages[2], self.h.quieter(dict(messages[2], content=text), parts[-1]["bound"]))
+
+    def test_words_that_give_way_where_the_results_find_no_room_keep_what_the_whole_results_leave(self):
+        # Twelve directory listings beside 4000 characters of text and a think call with a misnamed
+        # key: no cut of the listings fits beside the whole words, as each keeps 200 bytes, and beside
+        # the words' start and end every listing is whole. The words take back the room the listings
+        # leave, the think call still its thought alone; they kept 200 bytes, and 5000 went unused.
+        # A turn the words do not fit is not sent: with_words() is checked as on the rule's turn.
+        h = self.h
+        think = {"id": "t", "type": "function", "function": {"name": "think", "arguments": json.dumps({"thoughts": (WORDS * 60)[:3000]})}}
+        calls = [think] + [{"id": f"d{n}", "type": "function", "function": {"name": "list_dir", "arguments": json.dumps({"path": f"d{n}"})}}
+                           for n in range(12)]
+        turns = [{"role": "assistant", "content": (WORDS * 60)[:4000], "tool_calls": calls},
+                 {"role": "tool", "tool_call_id": "t", "content": "noted"}]
+        turns += [{"role": "tool", "tool_call_id": f"d{n}", "content": "entry\n" * 40} for n in range(12)]
+        room = h.prompt_size(turns, []) - 5000
+        fits = lambda turn: h.prompt_size(turn, []) <= room                                   # noqa: E731
+        parts = []
+        with patch.object(h, "trace", side_effect=lambda event, **data: parts.append(data)):
+            fitted = h.fit_exchange(turns, fits)
+        self.assertEqual(fitted[1:], turns[1:])                                             # every result whole
+        self.assertEqual(fitted[0]["tool_calls"][0]["function"]["arguments"], '{"thought": ""}')
+        kept = len(fitted[0]["content"])
+        self.assertTrue(200 < kept < 4000, kept)
+        self.assertEqual(fitted[0], h.quieter(turns[0], kept, as_written=False))
+        self.assertFalse(fits([h.quieter(turns[0], kept + 1, as_written=False)] + fitted[1:]))
+        self.assertEqual(parts, [{"part": "words", "bound": kept}])
+        parts.clear()
+        with patch.object(h, "with_words", side_effect=lambda head, results, fits, as_written=True: (10 ** 9, [head] + results)) as words:
+            with patch.object(h, "trace", side_effect=lambda event, **data: parts.append(data)):
+                fitted = h.fit_exchange(turns, fits)
+        self.assertEqual(words.call_count, 1)
+        self.assertEqual(fitted, [h.quieter(turns[0], as_written=False)] + turns[1:])
+        self.assertEqual(parts, [{"part": "words", "bound": 200}])
+
+    def test_a_think_call_written_as_its_thought_alone_beside_words_kept_whole_traces_the_longest_word(self):
+        # The turn above in a room 2900 bytes short of it: beside the whole listings, the text fits whole
+        # once the think call is its thought alone. The turn sent says other words than the model wrote,
+        # so the fit is traced, but no word was cut: the bound is the text's length, not the limit
+        # with_words() ends at, which is above every word.
+        h = self.h
+        text = (WORDS * 60)[:4000]
+        think = {"id": "t", "type": "function", "function": {"name": "think", "arguments": json.dumps({"thoughts": (WORDS * 60)[:3000]})}}
+        calls = [think] + [{"id": f"d{n}", "type": "function", "function": {"name": "list_dir", "arguments": json.dumps({"path": f"d{n}"})}}
+                           for n in range(12)]
+        turns = [{"role": "assistant", "content": text, "tool_calls": calls}, {"role": "tool", "tool_call_id": "t", "content": "noted"}]
+        turns += [{"role": "tool", "tool_call_id": f"d{n}", "content": "entry\n" * 40} for n in range(12)]
+        room = h.prompt_size(turns, []) - 2900
+        fits = lambda turn: h.prompt_size(turn, []) <= room                                   # noqa: E731
+        parts = []
+        with patch.object(h, "trace", side_effect=lambda event, **data: parts.append(data)):
+            fitted = h.fit_exchange(turns, fits)
+        self.assertEqual(fitted[1:], turns[1:])                                             # every result whole
+        self.assertEqual(fitted[0]["content"], text)                                        # and the text
+        self.assertEqual(fitted[0]["tool_calls"][0]["function"]["arguments"], '{"thought": ""}')
+        self.assertGreater(h.with_words(turns[0], turns[1:], fits, as_written=False)[0], len(text))
+        self.assertEqual(parts, [{"part": "words", "bound": len(text)}])
 
     def test_a_reviewer_turn_without_evidence_is_fitted_as_another_agents_turn(self):
         # Twelve file reads beside 4000 characters of text show the reviewer no evidence: its words

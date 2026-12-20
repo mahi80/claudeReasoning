@@ -936,6 +936,22 @@ def fit_exchange(turns: list[dict], fits: Callable[[list[dict]], bool]) -> list[
             trace("context_fitted", part="results", bound=fitted[0])
         return fitted[1]
 
+    def said(limit: int, turn: list[dict], kept: list[int] | None = None) -> list[dict]:
+        # The turn sent, traced where its assistant turn says other words than head: another text,
+        # or other arguments in a think call it keeps than in that call in head (`kept` holds where
+        # its calls are among head's, if it keeps fewer). quieter() cut the words to at most `limit`
+        # bytes each, so the bound is that limit, or the longest word the turn keeps where shorter:
+        # a think call written again as its thought alone can leave every word whole. A think call
+        # the last resort drops is counted in the last resort's own event, not here.
+        speaker, calls = turn[0], head.get("tool_calls") or []
+        theirs = calls if kept is None else [calls[k] for k in kept]
+        if speaker.get("content") != head.get("content") or any(
+                call["function"]["name"] == "think" and ours["function"]["arguments"] != call["function"]["arguments"]
+                for ours, call in zip(speaker.get("tool_calls") or [], theirs)):
+            longest = max((len(word.encode("utf-8", "surrogatepass")) for word in own_words(speaker)), default=0)
+            trace("context_fitted", part="words", bound=min(limit, longest))
+        return turn
+
     def shown(turn: list[dict]) -> int:
         return sum(evidence_cost(turn[at]["content"]) for at, _ in originals)
 
@@ -953,15 +969,28 @@ def fit_exchange(turns: list[dict], fits: Callable[[list[dict]], bool]) -> list[
             if shown(loud[1]) < prompt_size([head], []) - prompt_size([speaker], []):
                 quiet = shortened(speaker, crowded=loud[1] != cut(head, loud[0]), others=loud[0])
                 if quiet is not None and shown(quiet[1]) > shown(loud[1]):
-                    fitted = with_words(head, sent(quiet)[1:], fits)
+                    limit, fitted = with_words(head, sent(quiet)[1:], fits)
                     # with_words() reads the think calls again, deeper in the stack: on Python 3.11 a
                     # call nested near the recursion limit can then parse otherwise. Send its turn only
                     # if it fits, and else this one, which does.
-                    return fitted if fits(fitted) else quiet[1]
+                    if not fits(fitted):
+                        limit, fitted = 200, quiet[1]
+                    return said(limit, fitted)
         return sent(loud)
     quiet = shortened(quieter(head, as_written=False))
-    if quiet is not None or loud is not None:
-        return sent(quiet if quiet is not None else loud)
+    if quiet is not None and quiet[0] is None:
+        # Every result is whole beside the words' start and end: the words take back the room they
+        # leave, beside as much of the summary of earlier work as `fits` holds, as on the paths
+        # above. That is its floor, or none on prepare_context's retry without it, where the words
+        # can take the whole room. Sent only if it fits (see above).
+        limit, fitted = with_words(head, quiet[1][1:], fits, as_written=False)
+        if not fits(fitted):
+            limit, fitted = 200, quiet[1]
+        return said(limit, fitted)
+    if quiet is not None:
+        return said(200, sent(quiet))
+    if loud is not None:
+        return sent(loud)
     if EVIDENCE_PAGE.get() is not None and any(names.get(i) in EVIDENCE_TOOLS for i in answers):
         # A reviewer turn with no room even for that keeps its calls and says which results had
         # none, rather than fold pages it never saw. Other agents fold, since rerunning their
@@ -973,7 +1002,7 @@ def fit_exchange(turns: list[dict], fits: Callable[[list[dict]], bool]) -> list[
             if i in results else m for i, m in enumerate(rest)]
         if fits(noted):
             trace("context_fitted", part="noted")
-            return noted
+            return said(200, noted)
         # Not even that: keep the longest run of evidence calls that fits, showing their pages if
         # it can and notes if not, and name every read dropped with the rest, to be repeated.
         if len(answers) == len(calls):
@@ -1025,7 +1054,7 @@ def fit_exchange(turns: list[dict], fits: Callable[[list[dict]], bool]) -> list[
                         best, low = turn, middle
                 if best is not None:
                     trace("context_fitted", part=part, kept=low, dropped=len(answers) - low)
-                    return best
+                    return said(200, best, evidence[:low])
     return None
 
 
@@ -1196,12 +1225,14 @@ def quieter(head: dict, limit: int = 200, as_written: bool = True) -> dict:
     return shorter
 
 
-def with_words(head: dict, results: list[dict], fits: Callable[[list[dict]], bool]) -> list[dict]:
-    """The assistant turn beside `results`, its own words cut no further than it takes to fit."""
+def with_words(head: dict, results: list[dict], fits: Callable[[list[dict]], bool],
+               as_written: bool = True) -> tuple[int, list[dict]]:
+    """The assistant turn beside `results`, its own words cut no further than it takes to fit, by
+    quieter() with `as_written`, and the limit quieter() cut them to."""
     def largest(low: int, high: int) -> int:          # the turn fits at low, and is taken not to at high
         while high - low > 1:
             middle = (low + high) // 2
-            if fits([quieter(head, middle)] + results):
+            if fits([quieter(head, middle, as_written)] + results):
                 low = middle
             else:
                 high = middle
@@ -1219,10 +1250,10 @@ def with_words(head: dict, results: list[dict], fits: Callable[[list[dict]], boo
             pass
     ends = sorted((n for n in lengths if n > low), reverse=True)
     for above, n in zip([whole] + ends, ends):
-        if fits([quieter(head, n)] + results):
+        if fits([quieter(head, n, as_written)] + results):
             low = largest(n, above)
             break
-    return [quieter(head, low)] + results
+    return low, [quieter(head, low, as_written)] + results
 
 
 def prepare_context(system: str, task: str, summary: str, turns: list[dict], plan: str,
