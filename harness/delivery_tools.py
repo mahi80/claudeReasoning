@@ -123,7 +123,7 @@ def outside_workspace(path: Path, what: str) -> Path:
     return path
 
 
-def _check(name: str, spec) -> Check:
+def _check(name: str, spec, programs: dict[str, str] | None = None) -> Check:
     if not CHECK_NAME.fullmatch(name) or not isinstance(spec, dict) or set(spec) - {"argv", "timeout", "env"}:
         raise ValueError(f"check '{name}' must be a lowercase name with argv, timeout and env only")
     argv, timeout, env = spec.get("argv"), spec.get("timeout", DEFAULT_TIMEOUT), spec.get("env", [])
@@ -135,7 +135,11 @@ def _check(name: str, spec) -> Check:
     if (not isinstance(env, list) or len(set(env)) != len(env)
             or any(not isinstance(n, str) or not ENV_NAME.fullmatch(n) for n in env)):
         raise ValueError(f"check '{name}' env must list distinct environment variable names")
-    executable = Path(shutil.which(argv[0]) or argv[0])
+    argv = [(programs or {}).get(argv[0], argv[0]), *argv[1:]]
+    found = shutil.which(argv[0])
+    if found is None and os.path.basename(argv[0]) == argv[0]:   # a bare name: only PATH can supply it
+        raise ValueError(f"check '{name}': {argv[0]} is not on PATH; install it or give its full path")
+    executable = Path(found or argv[0])
     if not executable.is_absolute():
         executable = WORKSPACE / executable
     if executable.resolve().is_relative_to(WORKSPACE):
@@ -194,8 +198,11 @@ def _git(spec) -> Git:
                author.group(2), token_env, repo, api.rstrip("/"), tuple(settings.items()))
 
 
-def load_config(path: str) -> Config:
-    """Validate the operator's delivery config. Every problem is an error, never a default."""
+def load_config(path: str, programs: dict[str, str] | None = None) -> Config:
+    """Validate the operator's delivery config. Every problem is an error, never a default.
+
+    programs maps a check's program name to the program to run instead, for example
+    {"python": sys.executable}; the mapped program is the one validated and run."""
     source = outside_workspace(Path(path), "the delivery config")
     raw = json.loads(source.read_text(encoding="utf-8"))
     if not isinstance(raw, dict) or set(raw) - {"home", "checks", "gate", "stage_gates", "git", "adr"}:
@@ -205,7 +212,7 @@ def load_config(path: str) -> Config:
     home = outside_workspace(home if home.is_absolute() else source.parent / home, "home")
     if not isinstance(raw.get("checks", {}), dict):
         raise ValueError("checks must be an object of name -> {argv, timeout, env}")
-    checks = {name: _check(name, spec) for name, spec in raw.get("checks", {}).items()}
+    checks = {name: _check(name, spec, programs) for name, spec in raw.get("checks", {}).items()}
     gate = _names(raw.get("gate", []), checks, "gate")
     stage_gates = raw.get("stage_gates", {})
     if not isinstance(stage_gates, dict) or set(stage_gates) - set(STAGES):
@@ -606,7 +613,8 @@ def _push(config: Config, branch: str, title: str, body: str, token: str) -> str
 
 
 # ---------------------------------------------------------------- registration
-def register(path: str, adr_lint: Path | None = None, checks_only: bool = False) -> list[str]:
+def register(path: str, adr_lint: Path | None = None, checks_only: bool = False,
+             programs: dict[str, str] | None = None) -> list[str]:
     """Load the operator's config and add the delivery tools to the registry. Returns names.
 
     With adr_lint, a check named "adr" that lints the decision records is added unless
@@ -615,7 +623,7 @@ def register(path: str, adr_lint: Path | None = None, checks_only: bool = False)
     any file there, and these run with the token.
     """
     global CONFIG
-    config = load_config(path)
+    config = load_config(path, programs)
     for what, where in (("the harness", HERE), ("the interpreter", Path(sys.executable)),
                         ("the credential helper", HELPER)) + ((("the ADR lint", adr_lint),) if adr_lint else ()):
         outside_workspace(where, what)

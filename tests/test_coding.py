@@ -164,6 +164,12 @@ class CodingTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "executable must be outside"):
             coding.configure(str(self.config))
 
+    def test_a_program_missing_from_path_is_named(self):
+        self.config.write_text(json.dumps({"checks": {"tests": {
+            "argv": ["no-such-program-xyz", "--version"], "timeout": 10}}, "gate": ["tests"]}))
+        with self.assertRaisesRegex(ValueError, "no-such-program-xyz is not on PATH"):
+            coding.configure(str(self.config))
+
     def test_engine_failure_does_not_expose_provider_secrets(self):
         with patch.object(h, "run_agent", side_effect=RuntimeError("secret-provider-value")):
             result = coding.run("Build it")

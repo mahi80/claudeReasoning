@@ -124,10 +124,28 @@ print("PASS --delivery gives the agent the configured checks, and without it the
       else f"FAIL --delivery gives the agent the configured checks  [{with_tools.stdout[-400:]} {with_tools.stderr[-300:]} "
            f"{without_tools.stdout[-300:]} {without_tools.stderr[-200:]}]")
 
-# the shipped eval config works with this interpreter, and evals never get the git tools
+# the shipped eval configs load with no python on PATH: run_evals gives the loader this interpreter
+no_python = tmp / "no-python-here"
+no_python.mkdir()
+dry_runs = [subprocess.run([sys.executable, str(ROOT / "harness" / "run_evals.py"), str(ROOT / "evals" / tasks_file),
+                            *extra, "--delivery", str(ROOT / "evals" / config_file), "--dry-run"],
+                           env=dict(os.environ, PATH=str(no_python)), capture_output=True, text=True, timeout=120)
+            for tasks_file, extra, config_file in (("tasks.agent.jsonl", [], "delivery.evals.json"),
+                                                   ("tasks.coding.jsonl", ["--coding"], "delivery.coding.json"))]
+try:
+    no_path_ok = all(r.returncode == 0 and json.loads(r.stdout)["dry_run"] for r in dry_runs)
+except (ValueError, KeyError):
+    no_path_ok = False
+print("PASS the shipped eval configs load from the command line with no python on PATH" if no_path_ok
+      else "FAIL the shipped eval configs load from the command line with no python on PATH  "
+           f"[{[r.stderr[-300:] for r in dry_runs]}]")
+
+# the shipped eval config works with this interpreter, also with no python on PATH, and evals
+# never get the git tools
 import delivery_tools as dt  # noqa: E402
 
-shipped = dt.load_config(str(ROOT / "evals" / "delivery.evals.json"))
+with patch.dict(os.environ, {"PATH": str(no_python)}):
+    shipped = dt.load_config(str(ROOT / "evals" / "delivery.evals.json"), programs=run_evals.PYTHON)
 run_evals.prepare_checks(shipped)
 tests_check = shipped.checks["tests"]
 run_evals.h.WORKSPACE.mkdir(parents=True, exist_ok=True)
@@ -163,4 +181,4 @@ print("PASS an actual shared deadline stop is scored as timeout despite passing 
       else f"FAIL shared deadline outcome  [{expired}]")
 server.shutdown()
 sys.exit(0 if ok and checks and levels and failed_artifact and stopped_artifact and delivery_ok
-         and shipped_ok and missing_program and outcomes_ok and assisted_ok and deadline_ok else 1)
+         and no_path_ok and shipped_ok and missing_program and outcomes_ok and assisted_ok and deadline_ok else 1)

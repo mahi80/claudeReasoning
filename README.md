@@ -288,6 +288,11 @@ At least one check must appear in `gate`, for example:
 }
 ```
 
+Name a check's interpreter by its full path when the check needs a particular
+environment, such as a venv with the project's test tools: on Windows a bare `python`
+runs the base interpreter of the harness's own venv, without that venv's packages,
+whichever python PATH finds; the config still loads only if PATH has one.
+
 With this configuration, chat defaults to Coding mode at high effort. The shared
 executor implements the task, reruns every required check, then requests an independent
 read-only review. Only passing checks and an explicit first-line `PASS` accept a task.
@@ -431,6 +436,10 @@ python harness/deliver.py --stage build --branch feature/first
 GH_TOKEN=<fine-grained token: contents and pull requests on this one repository> \
     python harness/deliver.py --push-only --branch feature/first
 ```
+
+In the copied config, replace the `tests` check's `python` with the full path of an
+interpreter that has pytest and the target repository's dependencies (see Verified
+coding from chat and terminal).
 
 The harness checkout, its interpreter and the config stay outside the workspace. The
 config pins the `checks` the model may run through the `run_checks` tool (argv lists,
