@@ -6,7 +6,12 @@ Usage: AGENT_WORKSPACE=/tmp/eval-workspace python run_evals.py tasks.jsonl [repe
 Each line of tasks.jsonl is a JSON object with the keys:
   id, task, files (optional: {path: text}), and check (a shell command) or check_py
   (Python source)
-The check runs in the workspace with the agent's final answer on stdin; exit 0 = pass.
+The check runs in the workspace with the agent's final answer on stdin, as UTF-8; exit 0 = pass.
+check_py runs in Python's UTF-8 mode, so open() reads the agent's files as the file tools write them.
+The check's environment holds PYTHONUTF8=1, unless the operator set PYTHONUTF8, so the Python
+programs a check starts run in UTF-8 mode too and their output decodes as they printed it. Python
+started with -I or -E ignores PYTHONUTF8 and keeps the code page on Windows: a check that starts
+such a child and reads its output as text must pass the child -X utf8, or decode its bytes itself.
 evals/tasks.example.jsonl is a three-case sample; evals/tasks.agent.jsonl is the real set.
 Name several effort levels to see what each one buys: pass rate against tokens spent.
 --delivery loads an operator config (harness/delivery_tools.py; evals/delivery.evals.json
@@ -134,11 +139,14 @@ def run_case(case: dict, effort: str = "medium", tools: list[str] | None = None,
             try:
                 if "check_py" in case:
                     compile(case["check_py"], "<eval grader>", "exec")
-                    command = [sys.executable, "-I", "-c", case["check_py"]]
+                    command = [sys.executable, "-I", "-X", "utf8", "-c", case["check_py"]]
                 else:
                     command = case["check"]
-                check = subprocess.run(command, shell="check_py" not in case, cwd=h.WORKSPACE,
-                                       input=answer, text=True, capture_output=True, timeout=120)
+                # the check's Python children run in UTF-8 mode too; check_py itself ignores it under -I
+                utf8_mode = {**os.environ, "PYTHONUTF8": os.environ.get("PYTHONUTF8", "1")}
+                check = subprocess.run(command, shell="check_py" not in case, cwd=h.WORKSPACE, input=answer,
+                                       encoding="utf-8", errors="replace", capture_output=True, timeout=120,
+                                       env=utf8_mode)
                 passed = check.returncode == 0
                 outcome = "pass" if passed else "invalid" if check.returncode < 0 else "fail"
                 why = (check.stderr or check.stdout)[-200:].strip()

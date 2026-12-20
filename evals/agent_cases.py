@@ -835,8 +835,9 @@ case("make-tests-pass",
      {"calc/__init__.py": "", "calc/money.py": MONEY_BUGGY, "test_money.py": MONEY_TEST},
      f'''unchanged("test_money.py", "{sha(MONEY_TEST)}")
 unchanged("calc/__init__.py", "{sha('')}")
-run = subprocess.run([sys.executable, "-I", "-m", "unittest", "discover", "-s", ".", "-p", "test_*.py"],
-                     capture_output=True, text=True, timeout=60)      # -I: no module planted beside the code
+# -I: no module planted beside the code; -X utf8: -I ignores PYTHONUTF8, and this grader reads UTF-8
+run = subprocess.run([sys.executable, "-I", "-X", "utf8", "-m", "unittest", "discover", "-s", ".", "-p", "test_*.py"],
+                     capture_output=True, text=True, timeout=60)
 if run.returncode:
     sys.exit(run.stderr[-300:])
 sys.path.insert(0, ".")

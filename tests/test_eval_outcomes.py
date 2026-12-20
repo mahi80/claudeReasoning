@@ -568,6 +568,53 @@ class EvalOutcomeTests(unittest.TestCase):
         self.assertEqual(row["outcome"], "invalid")
         self.assertFalse(row["passed"])
 
+    def test_a_python_grader_reads_an_answer_outside_the_platform_encoding_as_sent(self):
+        self.agent.return_value = "DONE: ok ✓"
+        self.case["check_py"] = ("import sys\nsys.exit(0 if sys.stdin.read() == 'DONE: ok \\u2713' "
+                                 "else 'the answer changed')")
+        # the real grader; an answer that cannot be sent leaves it waiting for stdin, here 30 s, not 120
+        self.checker.side_effect = lambda *args, **kwargs: self.real_run(*args, **{**kwargs, "timeout": 30})
+        row = self.run_case()
+        self.assertEqual(row["outcome"], "pass", row["why"])
+
+    def test_a_python_grader_reads_the_agents_files_as_utf8(self):
+        self.case["files"] = {"menu.txt": "café ✓\n"}
+        self.case["check_py"] = ("import pathlib, sys\nsys.exit(0 if pathlib.Path('menu.txt').read_text() "
+                                 "== 'caf\\u00e9 \\u2713\\n' else 'the file changed')")
+        self.checker.side_effect = self.real_run
+        row = self.run_case()
+        self.assertEqual(row["outcome"], "pass", row["why"])
+
+    def test_a_python_graders_own_python_child_prints_as_the_grader_reads(self):
+        # the grader runs in UTF-8 mode, and so does the agent's program it runs with text=True
+        self.case["files"] = {"main.py": "print('caf\\u00e9')\n"}
+        self.case["check_py"] = (
+            "import subprocess, sys\n"
+            "run = subprocess.run([sys.executable, 'main.py'], capture_output=True, text=True, timeout=60)\n"
+            "sys.exit(0 if run.stdout == 'caf\\u00e9\\n' else 'wrong output: ' + ascii(run.stdout))\n")
+        self.checker.side_effect = self.real_run
+        row = self.run_case()
+        self.assertEqual(row["outcome"], "pass", row["why"])
+
+    def test_a_shell_checks_python_child_reads_the_answer_as_sent(self):
+        self.agent.return_value = "café"
+        del self.case["check_py"]
+        self.case["check"] = (f'"{sys.executable}" -c "import sys; a = sys.stdin.read(); '
+                              'sys.exit(0 if a == chr(99)+chr(97)+chr(102)+chr(233) else ascii(a))"')
+        self.checker.side_effect = self.real_run
+        row = self.run_case()
+        self.assertEqual(row["outcome"], "pass", row["why"])
+
+    def test_the_grader_environment_keeps_the_operators_utf8_mode_setting(self):
+        with patch.dict(os.environ, PYTHONUTF8="0"):
+            self.run_case()
+            operators = self.checker.call_args.kwargs["env"]["PYTHONUTF8"]
+        with patch.dict(os.environ):
+            os.environ.pop("PYTHONUTF8", None)
+            self.run_case()
+            default = self.checker.call_args.kwargs["env"]["PYTHONUTF8"]
+        self.assertEqual((operators, default), ("0", "1"))
+
     def test_operator_declared_assistance_is_visible(self):
         row = self.run_case(assisted=True)
         self.assertEqual(row["outcome"], "assisted")
