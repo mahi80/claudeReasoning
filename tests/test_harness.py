@@ -220,6 +220,100 @@ check("skill loaded on demand", "End with a list of open items." in out, out)
 out = h.run_agent("[scenario:sequence] two edits", SYSTEM, ALL)
 check("ordered execution of dependent calls", out == "q=second", out)
 
+# skills, workspace files and the plan are UTF-8, also where the platform's default encoding is
+# not (Windows' code page, or a C locale without UTF-8 mode): in cp1252 the UTF-8 bytes of a
+# closing quote do not decode, and an arrow or a check mark does not encode. The child's code is
+# a file: Python reads a source file as UTF-8 in any locale, a -c argument in the locale's encoding.
+legacy = tmp / "legacy"
+(legacy / "skills" / "quoting").mkdir(parents=True)
+(legacy / "workspace").mkdir()
+quoting = "---\nname: quoting\ndescription: Quote “done” — then stop\n---\nEnd with “DONE” → last.\n"
+said = "naïve — “quoted” → ✓\n"
+(legacy / "skills" / "quoting" / "SKILL.md").write_bytes(quoting.encode("utf-8"))
+(legacy / "workspace" / "said.txt").write_bytes(said.encode("utf-8"))
+(legacy / "workspace" / "quote.txt").write_bytes("say “done”\n".encode("utf-8"))
+(legacy / "run.py").write_text(r"""
+import json, sys
+from collections import Counter
+sys.path.insert(0, sys.argv[1])
+import mini_harness as h
+
+def call(tool, **args):
+    return h.execute({"name": tool, "arguments": json.dumps(args)}, h.REGISTRY, Counter())
+
+prompts, plan = [], json.dumps({"plan": "[x] read → [ ] edit"})
+
+def model(messages, *rest, **options):
+    prompts.append(messages[1]["content"])
+    if len(prompts) == 1:
+        return h.Reply("", [{"id": "p1", "name": "update_plan", "arguments": plan}])
+    return h.Reply("done", [])
+
+h.call_model = model
+print(json.dumps({
+    "skill": call("load_skill", name="quoting"), "read": call("read_file", path="said.txt"),
+    "write": [call("write_file", path="check.txt", content="✓\n"),
+              call("write_file", path="cafe.py", content="print('café')\n")],
+    "edit": call("edit_file", path="quote.txt", old_text="“done”", new_text="“finished”"),
+    "answer": h.run_agent("keep a plan", "fixture", ["update_plan"], effort="low"), "prompts": prompts}))
+""", encoding="utf-8")
+legacy_run = h.subprocess.run(
+    [sys.executable, "-X", "utf8=0", str(legacy / "run.py"), str(ROOT / "harness")],
+    capture_output=True, encoding="utf-8", errors="replace", timeout=60,
+    env={**os.environ, "LC_ALL": "C", "AGENT_SKILLS": str(legacy / "skills"),
+         "AGENT_WORKSPACE": str(legacy / "workspace"), "AGENT_TRACE": str(legacy / "trace.jsonl"),
+         "AGENT_CHECKPOINTS": str(legacy / "checkpoints")})
+seen = json.loads(legacy_run.stdout) if legacy_run.returncode == 0 else {}
+check("load_skill reads a skill as UTF-8 under a non-UTF-8 default encoding",
+      seen.get("skill") == quoting, ascii(seen.get("skill")) + legacy_run.stderr[-300:])
+check("read_file reads a workspace file as UTF-8 under a non-UTF-8 default encoding",
+      seen.get("read") == said, ascii(seen.get("read")))
+check("write_file writes the model's text as UTF-8, its line endings as sent, under a non-UTF-8 default encoding",
+      seen.get("write") == ["wrote 2 characters to check.txt", "wrote 14 characters to cafe.py"]
+      and (legacy / "workspace" / "check.txt").read_bytes() == "✓\n".encode("utf-8")
+      and (legacy / "workspace" / "cafe.py").read_bytes() == "print('café')\n".encode("utf-8"),
+      ascii(seen.get("write")))
+check("edit_file edits a UTF-8 file holding a closing quote under a non-UTF-8 default encoding",
+      seen.get("edit") == "edited quote.txt"
+      and (legacy / "workspace" / "quote.txt").read_bytes() == "say “finished”\n".encode("utf-8"),
+      ascii(seen.get("edit")))
+check("the plan is saved and shown to the model as UTF-8 under a non-UTF-8 default encoding",
+      seen.get("answer") == "done" and len(seen.get("prompts", [])) == 2
+      and seen["prompts"][1].endswith("\n\n[Current plan]\n[x] read → [ ] edit"), ascii(seen.get("prompts")))
+
+# edit_file keeps a file's own line endings on every OS, and matches the model's lines either way:
+# read_file shows a CRLF file's lines ending in LF, cat in run_shell shows them as they are
+(h.WORKSPACE / "lf.txt").write_bytes(b"one\ntwo\n")
+(h.WORKSPACE / "crlf.txt").write_bytes(b"one\r\ntwo\r\n")
+edited = [h.edit_file("lf.txt", "one\ntwo", "one\nand\ntwo"),
+          h.edit_file("crlf.txt", "one\ntwo", "one\nand\ntwo"),
+          h.edit_file("crlf.txt", "and\r\ntwo", "and\r\nthen\r\ntwo")]
+endings = [(h.WORKSPACE / name).read_bytes() for name in ("lf.txt", "crlf.txt")]
+check("edit_file keeps LF in an LF file and CRLF in a CRLF file, and matches the model's lines either way",
+      edited == ["edited lf.txt", "edited crlf.txt", "edited crlf.txt"]
+      and endings == [b"one\nand\ntwo\n", b"one\r\nand\r\nthen\r\ntwo\r\n"], f"{edited} {endings}")
+
+# edit_file rewrites the whole file, so it refuses a file that is not UTF-8 rather than replace
+# bytes the edit does not touch: here a Latin-1 e acute on the line before the edit
+(h.WORKSPACE / "latin1.txt").write_bytes(b"caf\xe9 au lait\nprice = 3\n")
+refused = h.execute({"name": "edit_file", "arguments": json.dumps(
+    {"path": "latin1.txt", "old_text": "price = 3", "new_text": "price = 4"})}, h.REGISTRY, Counter())
+check("edit_file refuses a file that is not UTF-8 and leaves its bytes as they were",
+      refused.startswith("ERROR: UnicodeDecodeError")
+      and (h.WORKSPACE / "latin1.txt").read_bytes() == b"caf\xe9 au lait\nprice = 3\n",
+      f"{ascii(refused)} {(h.WORKSPACE / 'latin1.txt').read_bytes()}")
+
+# cmd.exe misreads labels in a batch file whose lines end in LF alone, so write_file gives .bat
+# and .cmd files CRLF line ends on every OS; every other file keeps the line ends the model sent
+sent = {"batch/build.cmd": "@echo off\ncall :sub\r\ngoto :eof\n:sub\necho in sub\n",
+        "batch/RUN.BAT": "echo one\n", "batch/build.sh": "echo one\r\necho two\n"}
+wrote = [h.write_file(path, content) for path, content in sent.items()]
+stored = [(h.WORKSPACE / path).read_bytes() for path in sent]
+check("write_file writes batch files with CRLF line ends and every other file as sent",
+      wrote == [f"wrote {len(content)} characters to {path}" for path, content in sent.items()]
+      and stored == [b"@echo off\r\ncall :sub\r\ngoto :eof\r\n:sub\r\necho in sub\r\n", b"echo one\r\n",
+                     b"echo one\r\necho two\n"], f"{wrote} {stored}")
+
 # long tasks: the saved plan is pinned into every prompt and can be updated
 out = h.run_agent("[scenario:plan] long job with a plan", SYSTEM, ALL)
 check("plan pinned into each turn", out == "plan seen"

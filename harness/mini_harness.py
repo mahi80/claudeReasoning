@@ -292,7 +292,7 @@ def inside_workspace(path: str) -> Path:
       "or whenever you need a file's contents. Long files come back clipped.",
       obj(path="Path relative to the workspace root"), parallel=True)
 def read_file(path: str) -> str:
-    return inside_workspace(path).read_text(errors="replace")
+    return inside_workspace(path).read_text(encoding="utf-8", errors="replace")
 
 
 @tool("write_file", "Create a new text file in the workspace, or replace a whole file. "
@@ -302,7 +302,10 @@ def read_file(path: str) -> str:
 def write_file(path: str, content: str) -> str:
     p = inside_workspace(path)
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(content)
+    text = content
+    if p.suffix.lower() in (".bat", ".cmd"):      # cmd.exe misreads labels in a batch file with LF alone
+        text = content.replace("\r\n", "\n").replace("\n", "\r\n")
+    p.write_text(text, encoding="utf-8", newline="")   # as sent: the same bytes on every OS
     return f"wrote {len(content)} characters to {path}"
 
 
@@ -312,10 +315,12 @@ def write_file(path: str, content: str) -> str:
           new_text="Text to put in its place"), needs_approval=False)
 def edit_file(path: str, old_text: str, new_text: str) -> str:
     p = inside_workspace(path)
-    text = p.read_text()
+    text = p.read_bytes().decode("utf-8")         # line endings as stored, not as read_file shows them
+    ending = "\r\n" if "\r\n" in text else "\n"   # the model's lines end as the file's do
+    old_text, new_text = (s.replace("\r\n", "\n").replace("\n", ending) for s in (old_text, new_text))
     if text.count(old_text) != 1:
         return f"ERROR: old_text matched {text.count(old_text)} times; it must match once"
-    p.write_text(text.replace(old_text, new_text))
+    p.write_bytes(text.replace(old_text, new_text).encode("utf-8"))
     return f"edited {path}"
 
 
@@ -496,7 +501,7 @@ def load_skill(name: str) -> str:
     f = (SKILLS_DIR / name / "SKILL.md").resolve()
     if SKILLS_DIR not in f.parents or not f.exists():
         return f"ERROR: no skill named '{name}'"
-    return f.read_text()
+    return f.read_text(encoding="utf-8")
 
 
 # ---------------------------------------------------------------- model call
@@ -1286,7 +1291,7 @@ def plan_path() -> Path:
 def update_plan(plan: str) -> str:
     path = plan_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(plan)
+    path.write_text(plan, encoding="utf-8")
     trace("plan", plan=plan)
     return "plan saved"
 
@@ -1776,7 +1781,7 @@ def _run_agent(task: str, system: str, tool_names: list[str], label: str,
     elif planning:
         plan_path().unlink(missing_ok=True)       # a new task starts without an old plan
     for step in range(1, limit + 1):
-        plan = plan_path().read_text() if planning and plan_path().exists() else ""
+        plan = plan_path().read_text(encoding="utf-8") if planning and plan_path().exists() else ""
         messages, turns, summary = prepare_context(
             system, task, summary, turns, plan, list(allowed.values()), max_tokens, prompt_budget)
         mode = "off" if blank else thinking_mode(level, step, turns)
