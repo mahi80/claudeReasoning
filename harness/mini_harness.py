@@ -1683,7 +1683,9 @@ REJECTED = ("An independent reviewer rejected the answer:\n{verdict}\n\n"
 
 def page_overhead(pages: int) -> int:
     """Request bytes that `pages` evidence reads in one reviewer turn add besides the pages
-    themselves: the turn's tool calls and each result's message envelope."""
+    themselves: the turn's tool calls and each result's message envelope. A call is priced at its
+    worst, with a 64-character id and a 7-digit index and 8-digit offset, so calls with shorter
+    ids are overcharged; with_shortened's threshold was tuned with this price."""
     call = {"id": "call_" + "0" * 59, "type": "function",
             "function": {"name": "read_evidence", "arguments": json.dumps({"index": 10 ** 6, "offset": 10 ** 7})}}
     exchange = [{"role": "assistant", "content": None, "tool_calls": [call] * pages}]
