@@ -68,7 +68,7 @@ class CodeCliTests(unittest.TestCase):
                     mock_runpod.STATE.update(running=running, polls_left=0, starts=0, stops=0)
                     process = self.run_cli("[scenario:coding] pod fixture", env=self.env | {
                         "RUNPOD_POD_ID": "pod123", "RUNPOD_API_KEY": "rp-key",
-                        "RUNPOD_API": f"http://127.0.0.1:{port}/v1", "LLM_HEALTH_URL": f"http://127.0.0.1:{port}/health"})
+                        "RUNPOD_API": f"http://127.0.0.1:{port}/v2", "LLM_HEALTH_URL": f"http://127.0.0.1:{port}/health"})
                     self.assertEqual(process.returncode, expected, process.stdout + process.stderr)
                     self.assertEqual((mock_runpod.STATE["starts"], mock_runpod.STATE["stops"]), (0, 0))
                     if not running:
