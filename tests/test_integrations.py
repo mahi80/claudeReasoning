@@ -27,6 +27,9 @@ import integrations as i
 import mini_harness as h
 
 SHA = "a" * 40
+# written out, not taken from i.READS, so that a write moved into READS fails the write-approval test
+WRITES = {"create_issue", "update_issue", "comment_issue", "create_branch", "commit_files", "create_request",
+          "comment_request", "review_request", "approve_request", "merge_request", "transition_issue"}
 
 
 class IntegrationTests(unittest.TestCase):
@@ -109,9 +112,12 @@ class IntegrationTests(unittest.TestCase):
             ask.assert_not_called()
 
     def test_every_write_denied_before_http_even_with_auto_approve(self):
+        self.assertEqual(set(i.FIELDS) - i.READS, WRITES)
+        for name in self.names:
+            self.assertEqual(h.REGISTRY[name].operator_only, name.split("__", 1)[1] in WRITES, name)
         with patch.object(h, "ask_operator", return_value=False) as ask, patch.object(h, "AUTO_APPROVE", True):
             for service, operations in i.SUPPORTED.items():
-                for operation in operations - i.READS:
+                for operation in operations & WRITES:
                     self.assertTrue(self.execute(service, operation).startswith("DENIED"))
             self.assertGreater(ask.call_count, 0)
         self.assertEqual(self.requests, [])
@@ -149,6 +155,19 @@ class IntegrationTests(unittest.TestCase):
         self.assertTrue(self.execute("jira", "get_issue", arguments).startswith("ERROR"))
         self.assertEqual(self.requests, [])
 
+    def test_github_and_gitlab_refuse_issues_that_are_not_plain_numbers_before_any_request(self):
+        # "1\u0662" too: \d matches any Unicode digit, so a [1-9]\d* check would let it through
+        issues = ("abc", "-1", "1e3", "\u0661\u0662", "1\u0662", "12/comments", "../13", "12/../../pulls/3/merge",
+                  "12?state=all", "12#top", "12%2F..%2F13")
+        with patch.object(h, "ask_operator", return_value=True):
+            for service in ("github", "gitlab"):
+                for operation in ("get_issue", "update_issue", "comment_issue"):
+                    for issue in issues:
+                        with self.subTest(service=service, operation=operation, issue=issue):
+                            arguments = self.arguments(service, operation) | {"issue": issue}
+                            self.assertTrue(self.execute(service, operation, arguments).startswith("ERROR"))
+        self.assertEqual(self.requests, [])
+
     def test_paths_and_refs_cannot_rewrite_endpoint(self):
         for path in ("../secret", "/outside", "a/../b", "a%2F..%2Fsecret", "a\\b", "a?ref=other", "a//b"):
             for service in ("github", "gitlab"):
@@ -183,6 +202,14 @@ class IntegrationTests(unittest.TestCase):
                 self.assertFalse(i.CLIENTS)
         with self.assertRaisesRegex(ValueError, "outside"):
             i.load_config(str(WORKSPACE / "config.json"))
+
+    def test_real_clients_follow_no_redirects_and_take_no_settings_from_the_environment(self):
+        i.close()
+        i.load_config(str(self.config))         # the clients load_config builds, before load() swaps them
+        self.assertEqual(len(i.CLIENTS), len(i.SUPPORTED))
+        for connector in i.CLIENTS:
+            self.assertFalse(connector.client.follow_redirects, connector.service)
+            self.assertFalse(connector.client.trust_env, connector.service)
 
     def test_redirect_does_not_send_credentials_elsewhere(self):
         self.response = lambda request: httpx.Response(302, headers={"Location": "https://outside.example/steal"})
@@ -252,6 +279,17 @@ class IntegrationTests(unittest.TestCase):
                 args = self.arguments(service, "commit_files") | {"expected_head": "f" * 40}
                 self.assertIn("head changed", self.execute(service, "commit_files", args))
         self.assertTrue(all(request.method == "GET" for request in self.requests))
+
+    def test_short_too_long_or_non_hex_expected_heads_are_refused_before_any_request(self):
+        pinned = (("github", "commit_files"), ("github", "review_request"), ("github", "merge_request"),
+                  ("gitlab", "commit_files"), ("gitlab", "approve_request"), ("gitlab", "merge_request"))
+        with patch.object(h, "ask_operator", return_value=True):
+            for service, operation in pinned:
+                for head in ("a" * 7, "a" * 39, "g" * 40, "a" * 65, "main", "HEAD", SHA + "\n", "A" * 39 + "Z"):
+                    with self.subTest(service=service, operation=operation, head=head):
+                        arguments = self.arguments(service, operation) | {"expected_head": head}
+                        self.assertTrue(self.execute(service, operation, arguments).startswith("ERROR"))
+        self.assertEqual(self.requests, [])
 
     def test_gitlab_commit_uses_per_file_concurrency_guard(self):
         with patch.object(h, "ask_operator", return_value=True):
