@@ -66,14 +66,49 @@ client = OpenAI(base_url=BASE_URL, api_key=API_KEY, timeout=CALL_TIMEOUT)
 RUN_ID = contextvars.ContextVar("run_id", default="-")   # set by the caller per request
 LISTENERS: list[Callable[[dict], None]] = []             # e.g. a UI showing live progress
 TRACE_LOCK = threading.Lock()
+TRACE_TURN = 2 ** 62    # the byte Windows locks; reads of a locked byte fail, and none reaches this one
+TRACE_WAIT = 2.0        # seconds an append waits for its turn before it goes ahead without
+
+
+def lock_trace(f, lock: bool) -> None:
+    """Take or give up the open trace file's lock, by which processes take turns to append.
+    OSError if another process holds it, or if the file system cannot lock."""
+    if os.name == "nt":
+        import msvcrt
+        f.seek(TRACE_TURN)                       # the lock covers bytes from the file position
+        msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK if lock else msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(f, (fcntl.LOCK_EX | fcntl.LOCK_NB) if lock else fcntl.LOCK_UN)
 
 
 def trace(event: str, **data) -> None:
-    """Append one JSON line per event. This file is the audit trail."""
+    """Append one JSON line per event. This file is the audit trail.
+
+    Processes sharing the file take turns: on Windows an append is a seek to the end and then a
+    write, and another process's append could come between the two, losing and tearing records.
+    An append that has no turn within TRACE_WAIT, or cannot lock, goes ahead without."""
     record = {"ts": round(time.time(), 3), "run": RUN_ID.get(), "event": event, **data}
+    line = (json.dumps(record) + os.linesep).encode("utf-8")
     with TRACE_LOCK:
-        with TRACE_FILE.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(record) + "\n")
+        with TRACE_FILE.open("ab", buffering=0) as f:
+            locked, give_up = False, time.monotonic() + TRACE_WAIT
+            while not locked:
+                try:
+                    lock_trace(f, True)
+                    locked = True
+                except (BlockingIOError, PermissionError):      # another process's turn
+                    if time.monotonic() > give_up:
+                        break
+                    time.sleep(0.001)
+                except OSError:                                 # no locks on this file system
+                    break
+            f.write(line)                                       # one write, at the end of the file
+            if locked:
+                try:
+                    lock_trace(f, False)
+                except OSError:                                 # closing the file gives it up too
+                    pass
     for listener in LISTENERS:
         listener(record)
 

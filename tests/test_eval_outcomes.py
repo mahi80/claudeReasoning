@@ -790,6 +790,60 @@ class EvalOutcomeTests(unittest.TestCase):
         self.assertEqual({(row["worker"], row["sequence"]) for row in rows},
                          {(worker, sequence) for worker in range(8) for sequence in range(100)})
 
+    def test_processes_sharing_one_trace_file_keep_every_record_whole(self):
+        # The chat server, the CLIs and deliver.py all default to ./trace.jsonl. On Windows an
+        # append is a seek to the end and then a write, and two processes appending at once
+        # overwrote and tore each other's records; on Linux an append is one step.
+        code = ("import sys, mini_harness as h\n"
+                "print('ready', flush=True)\n"
+                "sys.stdin.readline()\n"
+                "for n in range(3000):\n"
+                "    h.trace('fixture', writer=sys.argv[1], sequence=n, padding='x' * (n % 200))\n"
+                "h.client.close()\n")
+        env = dict(os.environ, PYTHONPATH=str(ROOT / "harness"), LLM_API_KEY="EMPTY",
+                   LLM_BASE_URL="http://127.0.0.1:9/v1", AGENT_TRACE=str(self.e.h.TRACE_FILE))
+        writers = [subprocess.Popen([sys.executable, "-c", code, name], cwd=self.root, env=env,
+                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                   for name in ("a", "b")]
+        for writer in writers:
+            self.addCleanup(writer.kill)
+            self.assertEqual(writer.stdout.readline().strip(), b"ready")
+        for writer in writers:                              # both start appending at once
+            writer.stdin.write(b"go\n")
+            writer.stdin.flush()
+        for writer in writers:
+            _, err = writer.communicate(timeout=120)
+            self.assertEqual(writer.returncode, 0, err.decode(errors="replace"))
+        lines = self.e.h.TRACE_FILE.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(lines), 6000)
+        self.assertEqual(sorted((row["writer"], row["sequence"]) for row in map(json.loads, lines)),
+                         [(name, n) for name in ("a", "b") for n in range(3000)])
+
+    def test_a_trace_file_that_cannot_be_locked_is_still_appended_to(self):
+        # A file system without locks, or another process that keeps the lock, must not end a
+        # run: the record goes in as before, at once or after a wait.
+        for error in (OSError("no locks on this file system"), BlockingIOError("held"), PermissionError("held")):
+            with self.subTest(error=type(error).__name__), patch.object(self.e.h, "TRACE_WAIT", 0.05), \
+                    patch.object(self.e.h, "lock_trace", side_effect=error) as lock:
+                self.e.h.trace("fixture", error=type(error).__name__)
+                if isinstance(error, (BlockingIOError, PermissionError)):
+                    self.assertGreater(lock.call_count, 1)          # it waited for the other process
+                else:
+                    self.assertEqual(lock.call_count, 1)
+        rows = [json.loads(line) for line in self.e.h.TRACE_FILE.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([row["error"] for row in rows], ["OSError", "BlockingIOError", "PermissionError"])
+
+    def test_the_trace_can_be_read_while_an_append_holds_its_lock(self):
+        # Windows refuses reads of a locked byte, so a lock on one that a reader reads would fail
+        # run_evals, which reads the trace while another process may be appending to it.
+        self.e.h.trace("fixture", sequence=0)
+        with self.e.h.TRACE_FILE.open("ab", buffering=0) as f:
+            self.e.h.lock_trace(f, True)
+            try:
+                self.assertEqual(json.loads(self.e.h.TRACE_FILE.read_text(encoding="utf-8"))["sequence"], 0)
+            finally:
+                self.e.h.lock_trace(f, False)
+
     def test_invalid_fixture_path_is_invalid_before_execution(self):
         self.case["files"] = {"../outside.txt": "not permitted"}
         row = self.run_case()
