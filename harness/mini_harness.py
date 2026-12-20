@@ -140,6 +140,7 @@ class RunBudget:
         self.tokens = self.reserved_tokens = self.workers = 0
         self.observations: list[dict] = []
         self.journal = None
+        self.swept: set[Path] = set()        # checkpoint files whose stale drafts this run removed
         self.published: list[str] = []
         self.cost = self.reserved_cost = 0.0
         self.stopped = ""
@@ -1390,11 +1391,46 @@ def published_journal(target: Path) -> str | None:
     return journal if isinstance(journal, str) and re.fullmatch(r"[0-9a-f]{32}", journal) else None
 
 
+DRAFT_MAX_AGE = 3600    # seconds; a save's draft lives for a moment, so an older one is a crash's
+
+
+def remove_stale_drafts(target: Path) -> None:
+    """Delete this key's drafts that a save which crashed left behind, and the one draft name
+    that every save used before saves had their own."""
+    named = re.compile(re.escape(target.stem) + r"(\.[0-9a-f]{32})?\.tmp")
+    cutoff = time.time() - DRAFT_MAX_AGE
+    try:
+        drafts = [path for path in target.parent.iterdir() if named.fullmatch(path.name)]
+    except OSError:
+        return
+    for path in drafts:
+        try:
+            if path.stat().st_mtime < cutoff:
+                path.unlink()
+        except OSError:                                 # gone, or in use: never fail the run
+            pass
+
+
+def publish(draft: Path, target: Path) -> None:
+    """Rename draft over target. Windows refuses while another process has target open, as a
+    run sharing the key does while it reads or replaces it: there, try again for a while."""
+    for wait in (0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1.0, None):
+        try:
+            draft.replace(target)
+            return
+        except PermissionError:
+            if os.name != "nt" or wait is None:
+                raise
+            time.sleep(wait)
+
+
 def save_checkpoint(task: str, summary: str, turns: list[dict]) -> None:
     """Called after every finished step, so a crash or a stopped pod loses one step."""
     CHECKPOINT_DIR.mkdir(parents=True, exist_ok=True)
     target = checkpoint_file(task)
-    draft = target.with_suffix(".tmp")
+    # A draft of its own: two runs saving one key (one task without a run id, or one run id
+    # twice) must not write into one draft or rename it from under each other.
+    draft = target.with_name(f"{target.stem}.{uuid.uuid4().hex}.tmp")
     budget = BUDGET.get()
     with budget.lock:
         if budget.journal is None or budget.journal.target != target:
@@ -1402,14 +1438,24 @@ def save_checkpoint(task: str, summary: str, turns: list[dict]) -> None:
             previous = published_journal(target)        # left by an earlier run of this task
             if previous and previous != budget.journal.id:
                 budget.journal.superseded = previous
+        if target not in budget.swept:                  # the run's first save, resumed or not
+            budget.swept.add(target)
+            remove_stale_drafts(target)
         journal = budget.journal
         evidence = journal.append(budget.observations)
-        with draft.open("w", encoding="utf-8") as stream:
-            json.dump({"format": 2, "task": task, "summary": summary, "turns": turns,
-                       "evidence": evidence}, stream)
-            stream.flush()
-            os.fsync(stream.fileno())
-        draft.replace(target)
+        try:
+            with draft.open("x", encoding="utf-8") as stream:
+                json.dump({"format": 2, "task": task, "summary": summary, "turns": turns,
+                           "evidence": evidence}, stream)
+                stream.flush()
+                os.fsync(stream.fileno())
+            publish(draft, target)
+        except BaseException:
+            try:
+                draft.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
         if journal.superseded:                          # nothing names it any more
             try:
                 journal.sibling(journal.superseded).unlink(missing_ok=True)
