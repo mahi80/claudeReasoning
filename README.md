@@ -318,6 +318,16 @@ denies pending approvals and stops the shared run; inspect changes before resumi
 The coding CLI requires an already-running model pod and never starts or stops it;
 the operator remains responsible for GPU billing. Chat retains its idle watchdog.
 
+Shell commands and checks run Python in UTF-8 mode (`PYTHONUTF8=1`) on every platform, as
+their output is read as UTF-8 and the file tools write UTF-8. Python already runs that
+way on Linux in these environments, which set no locale. A Python child's standard
+streams, text pipes and `open()` then use UTF-8, not Windows' code page. A check that
+needs the code page can list `PYTHONUTF8` in its `env`, with `PYTHONUTF8=0` exported.
+Python started with `-I` or `-E`, as in the `tests` check above, ignores the variable and
+keeps the code page on Windows. Where such a process and one in UTF-8 mode exchange text
+through a pipe, give the `-I` or `-E` one `-X utf8` too, or decode the bytes. Eval
+graders work the same way (`harness/run_evals.py`).
+
 Checks and shell commands have bounded output (1 MiB) and process-tree cleanup on
 timeout, cancellation or output overflow. Python checks set `PYTHONSAFEPATH=1`, and
 workspace-owned check executables are refused. These protections do not make arbitrary

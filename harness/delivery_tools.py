@@ -267,6 +267,7 @@ def base_env(config: Config) -> dict[str, str]:
 def check_env(config: Config, check: Check) -> dict[str, str]:
     env = base_env(config)
     env.update({name: os.environ[name] for name in check.env if name in os.environ})
+    env.setdefault("PYTHONUTF8", "1")   # UTF-8 mode, as run_check reads, unless the check passes the operator's
     env["PYTHONSAFEPATH"] = "1"
     return env
 

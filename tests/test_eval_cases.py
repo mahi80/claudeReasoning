@@ -8,6 +8,7 @@ near-misses and harmless variations.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -38,8 +39,10 @@ def graded(case_id: str, solved: bool = True, **changes: str) -> tuple[bool, str
         for path, content in changes.items():      # keyword-safe names, or literal paths
             literal = "/" in path or "." in path
             ac.put(root, path if literal else path.replace("__", "/").replace("_dot_", "."), content)
-        run = subprocess.run([sys.executable, "-I", "-c", case["check_py"]], cwd=root, input=answer,
-                             text=True, capture_output=True, timeout=60)
+        grader = [sys.executable, "-I", "-X", "utf8", "-c", case["check_py"]]   # as run_evals runs it
+        run = subprocess.run(grader, cwd=root, input=answer, encoding="utf-8", errors="replace",
+                             capture_output=True, timeout=60,
+                             env={**os.environ, "PYTHONUTF8": os.environ.get("PYTHONUTF8", "1")})
     return run.returncode == 0, (run.stderr or run.stdout).strip()[-160:]
 
 
@@ -144,6 +147,10 @@ fine = {
                               "    shares = [total_cents // people] * people\n"
                               "    for i in range(total_cents - sum(shares)):\n        shares[i] += 1\n"
                               "    return shares\n"}),
+    # the grader's unittest child runs with -I, which ignores PYTHONUTF8, so it needs -X utf8 to
+    # print a check mark on Windows, and the grader reads its output as UTF-8
+    "make-tests-pass: a fix that prints a check mark when it is imported": ("make-tests-pass", {
+        "calc__money_dot_py": ac.MONEY_FIXED + "print('split_bill ready \\u2713')\n"}),
 }
 for name, (case_id, changes) in fine.items():
     passed, why = graded(case_id, **changes)

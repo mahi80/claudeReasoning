@@ -90,6 +90,7 @@ TESTS_CHECK = [sys.executable, "-c", "import pathlib, sys\np = pathlib.Path('cal
 ENV_CHECK = [sys.executable, "-c", "import os\nprint('HOME=' + os.environ.get('HOME', ''))\n"
              "print('SECRET_PROBE=' + str('SECRET_PROBE' in os.environ))\n"
              "print('PASS_PROBE=' + os.environ.get('PASS_PROBE', '-'))\n"
+             "print('ACCENT=caf' + chr(233))\n"
              "print('KEYS=' + ','.join(sorted(os.environ)))"]
 
 
@@ -221,7 +222,7 @@ check("delivery tools register with the right approval and repetition rules",
 out = dt.run_checks("env", "probe the environment")
 keys = set(next(line for line in out.splitlines() if line.startswith("KEYS=")).removeprefix("KEYS=").split(","))
 allowed_keys = {"PATH", "HOME", "TMPDIR", "TEMP", "TMP", "PASS_PROBE", "SYSTEMROOT", "SYSTEMDRIVE", "COMSPEC",
-                "PATHEXT", "WINDIR", "PYTHONSAFEPATH"}
+                "PATHEXT", "WINDIR", "PYTHONSAFEPATH", "PYTHONUTF8"}
 # On Linux the check's own Python adds LC_CTYPE when it finds no locale (PEP 538 C-locale
 # coercion), so the probe may report it; what the harness hands over must still be the list.
 passed_env = set(dt.check_env(dt.CONFIG, dt.CONFIG.checks["env"]))
@@ -230,7 +231,42 @@ check("checks run with a private HOME, no git state and only allow-listed variab
       and "PASS_PROBE=passed-through" in out and keys <= allowed_keys | {"LC_CTYPE"} and "PASS_PROBE" in keys
       and passed_env <= allowed_keys and "PASS_PROBE" in passed_env
       and dt.checks_home(dt.CONFIG) != dt.git_state(dt.CONFIG)
-      and not (dt.checks_home(dt.CONFIG) / "gitconfig").exists(), out)
+      and not (dt.checks_home(dt.CONFIG) / "gitconfig").exists(), ascii(out))
+# run_check reads a check's output as UTF-8, so a Python check runs in UTF-8 mode, not in Windows'
+# code page, unless the check passes the operator's own PYTHONUTF8; so does a Python child it starts
+check("a check's Python child prints accented text as run_checks reads it",
+      "ACCENT=caf" + chr(233) in out, ascii(out))
+NESTED = (sys.executable, "-c", "import subprocess, sys\n"
+          "run = subprocess.run([sys.executable, '-c', \"print('caf' + chr(233))\"], capture_output=True, text=True)\n"
+          "sys.exit(0 if run.stdout == 'caf' + chr(233) + '\\n' else 'got ' + ascii(run.stdout))")
+nested_exit, nested, _ = dt.run_check(dt.CONFIG, dt.Check("nested", NESTED, 30.0, ()))
+check("a check's Python child reads its own Python child's accented output as printed",
+      nested_exit == 0, f"{nested_exit} {ascii(nested)}")
+with patch.dict(os.environ, PYTHONUTF8="0"):
+    own_mode = dt.check_env(dt.CONFIG, dt.Check("own", ("python",), 1.0, ("PYTHONUTF8",)))
+    set_mode = dt.check_env(dt.CONFIG, dt.CONFIG.checks["env"])
+check("checks get PYTHONUTF8=1 unless they pass the operator's own",
+      own_mode.get("PYTHONUTF8") == "0" and set_mode.get("PYTHONUTF8") == "1",
+      f"{own_mode.get('PYTHONUTF8')} {set_mode.get('PYTHONUTF8')}")
+# On Linux a file name need not be UTF-8: UTF-8 mode keeps surrogateescape on a check's standard
+# output, so a Python check prints such a name instead of raising. Windows names are Unicode.
+odd = os.fsencode(str(workspace / "odd-names"))
+if os.name == "nt":
+    print("SKIP a check shows a file name that is not UTF-8: Windows file names are always Unicode")
+else:
+    try:
+        os.mkdir(odd)
+        open(odd + b"/caf\xe9.txt", "wb").close()
+    except OSError as err:              # macOS, for one, refuses such a name
+        print(f"SKIP a check shows a file name that is not UTF-8: {err}")
+    else:
+        names = (sys.executable, "-c", "import os\nfor name in os.listdir('odd-names'):\n    print(name)")
+        names_exit, listed, _ = dt.run_check(dt.CONFIG, dt.Check("names", names, 30.0, ()))
+        os.remove(odd + b"/caf\xe9.txt")
+        check("a check shows a file name that is not UTF-8 as its Python child printed it",
+              names_exit == 0 and listed == "caf\ufffd.txt\n", f"{names_exit} {ascii(listed)}")
+    if os.path.isdir(odd):
+        os.rmdir(odd)                   # the workspace is a git work tree the stages below commit
 unknown = dt.run_checks("nope", "x")
 check("an unknown check is refused with the configured names",
       unknown.startswith("ERROR: no check named 'nope'") and "tests" in unknown, unknown)
