@@ -1,16 +1,31 @@
 from __future__ import annotations
 
+import contextlib
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "harness"))
 import process_runner as runner
+
+# How long run() may take, past the moment it should stop, to notice that and clean up. The
+# timeout bounds allow it past the timeout: run()'s own, counted from the call, or the one
+# remaining() set. The output-limit and cancel bounds count from when a thread of the test saw
+# the child's pid: after the child has started, which under load can take seconds, and before
+# run() can have noticed anything. Raise it on a machine that is loaded far beyond its cores.
+SLACK = float(os.environ.get("PROCESS_RUNNER_TEST_SLACK", "4"))
+
+# How far apart run() may call remaining() in the output-limit and cancel tests, from the poll in
+# which the test saw the child's pid on. run() polls every 0.05 s. Those tests' bounds count from
+# the sighting, so how much of them a slow poll uses depends on when in it the pid was seen. The
+# output-limit bound covers up to two polls, so each must take less than half of it.
+POLL = SLACK / 2
 
 
 def kernel32():
@@ -86,6 +101,49 @@ class ProcessRunnerTests(unittest.TestCase):
                     self.fail(f"Child {pid} is still running: {state}")
                 time.sleep(0.01)
 
+    @contextlib.contextmanager
+    def pid_seen(self, read=False):
+        """While the block runs, a thread looks for the child's 'pid' every 10 ms, independently
+        of run() and its calls to remaining(). The dict it yields gets 'at', the time.monotonic()
+        when the thread found the file, and with read=True 'pid', the number in it, read before
+        'at' is set. On Windows the new 'pid' may be held open for a moment, so a read that
+        raises PermissionError is tried again, and the errors are kept in 'denied'."""
+        seen, stop = {"denied": []}, threading.Event()
+        def look():
+            path = self.cwd / "pid"
+            while not stop.wait(0.01):
+                if not path.exists():
+                    continue
+                if read:
+                    try:
+                        seen["pid"] = int(path.read_text())
+                    except PermissionError as error:
+                        seen["denied"].append(error)
+                        continue
+                seen["at"] = time.monotonic()
+                return
+        thread = threading.Thread(target=look, daemon=True)
+        thread.start()
+        try:
+            yield seen
+        finally:
+            stop.set()
+            thread.join()
+
+    def assert_polled(self, calls, at):
+        """run() called remaining() at the times in `calls`, and the test saw the child's pid at
+        `at`. From the last call before `at` on, or from the first call if none came before it,
+        each call must come less than POLL s after the one before it. The tests act at the first
+        call after `at` but never at run()'s first call, so this checks at least one whole poll:
+        the one in which the pid was seen, or if it was seen before any call, the first one. So
+        a slow poll fails whenever the pid was seen. Process creation comes before the first
+        call, and the child's start runs beside the polls, so neither counts."""
+        since = [t for t in calls if t < at][-1:] + [t for t in calls if t >= at]
+        gap = max((later - earlier for earlier, later in zip(since, since[1:])), default=0)
+        took = (f"run() took {gap:.3f} s between two calls of remaining(), from the poll in which"
+                " the test saw the child's pid on")
+        self.assertLess(gap, POLL, f"{took}, over {POLL:g} s")
+
     def test_success_and_nonzero_exit_return_output(self):
         done = self.run_code("import sys; print('out'); print('err', file=sys.stderr); sys.exit(3)")
         self.assertEqual(done.returncode, 3)
@@ -102,7 +160,7 @@ class ProcessRunnerTests(unittest.TestCase):
         elapsed = time.monotonic() - start
         ended = f"run() ended {elapsed:.3f} s after the call"
         self.assertGreaterEqual(elapsed, 2, f"{ended}, before its 2 s timeout")
-        self.assertLess(elapsed, 6, f"{ended}, over 4 s past its 2 s timeout")
+        self.assertLess(elapsed, 2 + SLACK, f"{ended}, over {SLACK:g} s past its 2 s timeout")
 
     def test_timeout_kills_descendants_holding_output_after_parent_exit(self):
         # The child starts a grandchild that inherits its output, writes their pids and waits for
@@ -141,7 +199,8 @@ class ProcessRunnerTests(unittest.TestCase):
         elapsed = time.monotonic() - exit_seen[0]
         ended = f"run() ended {elapsed:.3f} s after remaining() saw the child exit"
         self.assertGreaterEqual(elapsed, 1, f"{ended}, before the 1 s timeout remaining() set")
-        self.assertLess(elapsed, 5, f"{ended}, over 4 s past the 1 s timeout remaining() set")
+        self.assertLess(elapsed, 1 + SLACK,
+                        f"{ended}, over {SLACK:g} s past the 1 s timeout remaining() set")
         self.assert_child_stopped(int((self.cwd / "pid").read_text().split()[0]))
 
     def test_timeout_fires_after_a_shell_exits_leaving_a_background_process_holding_output(self):
@@ -168,7 +227,8 @@ class ProcessRunnerTests(unittest.TestCase):
             elapsed = time.monotonic() - start
             ended = f"run() ended {elapsed:.3f} s after the call"
             self.assertGreaterEqual(elapsed, timeout, f"{ended}, before its {timeout} s timeout")
-            self.assertLess(elapsed, timeout + 4, f"{ended}, over 4 s past its {timeout} s timeout")
+            self.assertLess(elapsed, timeout + SLACK,
+                            f"{ended}, over {SLACK:g} s past its {timeout} s timeout")
             if b"parent-done" in caught.exception.output:
                 break
         else:
@@ -184,36 +244,71 @@ class ProcessRunnerTests(unittest.TestCase):
         self.assert_child_stopped(int((self.cwd / "pid").read_text()))
 
     def test_output_limit_stops_a_print_loop(self):
-        # The child writes its pid and waits for 'go' before it prints. run() calls remaining()
-        # while the child runs, and that takes a handle to the child before letting it go, so the
-        # test can check that the child has exited by the time run() returns.
+        # The child writes its pid and waits for 'go' before it prints. At its first call after a
+        # thread of the test has read the pid, but never at run()'s first call, remaining() takes
+        # a handle to the child and lets it go, so the test can check that the child has exited
+        # by the time run() returns. The bound counts from the read, so the child's start, however
+        # slow, does not count. It covers the time to that call, the poll that sees the overflow
+        # and the cleanup: up to two polls, but one if the read came late in its poll. So
+        # assert_polled() checks the polls themselves.
         code = ("import os, time; from pathlib import Path\n"
                 "Path('pid.part').write_text(str(os.getpid())); os.replace('pid.part', 'pid')\n"
                 "while not Path('go').exists(): time.sleep(0.01)\n"
                 "while True: os.write(1, b'x'*8192)")
-        child = []
+        child, calls = [], []
         def remaining(cap):
-            if not child and (self.cwd / "pid").exists():
-                child.append(self.watch(int((self.cwd / "pid").read_text())))
+            go = bool(calls) and not child and "at" in seen
+            calls.append(time.monotonic())
+            if go:
+                child.append(self.watch(seen["pid"]))
                 (self.cwd / "go").touch()
             return cap
-        start = time.monotonic()
-        with self.assertRaises(runner.OutputLimitExceeded):
-            self.run_code(code, timeout=10, remaining=remaining)
-        self.assertLess(time.monotonic() - start, 5)
+        with self.pid_seen(read=True) as seen, self.assertRaises(runner.OutputLimitExceeded):
+            try:
+                self.run_code(code, remaining=remaining)
+            except subprocess.TimeoutExpired:
+                if "at" not in seen:
+                    denied = seen["denied"]
+                    self.fail("the test had not read 'pid' when run() timed out"
+                              + (f"; {len(denied)} reads raised {denied[-1]}" if denied else ""))
+                raise
+        self.assert_polled(calls, seen["at"])
+        elapsed = time.monotonic() - seen["at"]
+        ended = f"run() ended {elapsed:.3f} s after the test read the child's pid"
+        self.assertLess(elapsed, SLACK, f"{ended}, over {SLACK:g} s")
         self.assert_exited(child[0])
 
     def test_cancel_callback_stops_a_running_process_tree(self):
+        # The cancel falls due when a thread of the test sees that the child has written its pid,
+        # so the child's start, however slow, does not count. remaining() raises at its first call
+        # after that, but never at run()'s first call, and the bound counts from when the cancel
+        # fell due, so it covers how soon run() asks remaining() as well as its cleanup. How soon
+        # that is depends on when in its poll the cancel fell due, so assert_polled() checks the
+        # polls themselves.
         class Cancelled(RuntimeError):
             pass
-        start = time.monotonic()
+        code = ("import os, time; from pathlib import Path\n"
+                "Path('pid.part').write_text(str(os.getpid())); os.replace('pid.part', 'pid')\n"
+                "time.sleep(60)")
+        calls = []
         def remaining(cap):
-            if time.monotonic() - start > 0.3:
+            cancel = bool(calls) and "at" in due
+            calls.append(time.monotonic())
+            if cancel:
                 raise Cancelled()
             return cap
-        with self.assertRaises(Cancelled):
-            self.run_code("import time; time.sleep(60)", timeout=60, remaining=remaining)
-        self.assertLess(time.monotonic() - start, 5)
+        with self.pid_seen() as due, self.assertRaises(Cancelled):
+            try:
+                self.run_code(code, remaining=remaining)
+            except subprocess.TimeoutExpired:
+                if "at" not in due:
+                    self.fail("the child had not written 'pid' when run() timed out")
+                raise
+        self.assert_polled(calls, due["at"])
+        elapsed = time.monotonic() - due["at"]
+        ended = (f"run() ended {elapsed:.3f} s after the cancel fell due, when the test saw"
+                 " the child's pid")
+        self.assertLess(elapsed, SLACK, f"{ended}, over {SLACK:g} s")
 
 
 if __name__ == "__main__":
