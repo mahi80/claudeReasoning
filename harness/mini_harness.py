@@ -118,7 +118,7 @@ EVIDENCE_PAGE = contextvars.ContextVar("evidence_page", default=None)   # (three
 EVIDENCE_TURN = contextvars.ContextVar("evidence_turn", default=(1, 0, ()))  # (reads, words, other results' sizes)
 NO_ROOM = "ERROR: no room was left in this turn"
 EVIDENCE_TOOLS = ("list_evidence", "read_evidence")
-TURN_WORDS = 512        # request bytes of a reviewer turn's own words before its pages give way
+TURN_WORDS = 512        # request bytes of a reviewer turn's other calls and words' start and end before pages give way
 
 
 class BudgetExceeded(RuntimeError):
@@ -887,7 +887,9 @@ def fit_exchange(turns: list[dict], fits: Callable[[list[dict]], bool]) -> list[
     marked), then the turn's own text and think thoughts. During a review those give way before
     its pages where the pages show less evidence than cutting the words would free and would show
     more beside them, and a turn with more evidence calls than its room holds names the pages it
-    cut short (see with_shortened). None if even that cannot fit."""
+    cut short (see with_shortened). The reads were sized beside the words' start and end alone (see
+    _run_agent), so the rest of the words is weighed against pages that did not shrink for it. None
+    if even that cannot fit."""
     if fits(turns):
         return turns
     head, rest = dict(turns[0]), list(turns[1:])
@@ -934,6 +936,22 @@ def fit_exchange(turns: list[dict], fits: Callable[[list[dict]], bool]) -> list[
             trace("context_fitted", part="results", bound=fitted[0])
         return fitted[1]
 
+    def said(limit: int, turn: list[dict], kept: list[int] | None = None) -> list[dict]:
+        # The turn sent, traced where its assistant turn says other words than head: another text,
+        # or other arguments in a think call it keeps than in that call in head (`kept` holds where
+        # its calls are among head's, if it keeps fewer). quieter() cut the words to at most `limit`
+        # bytes each, so the bound is that limit, or the longest word the turn keeps where shorter:
+        # a think call written again as its thought alone can leave every word whole. A think call
+        # the last resort drops is counted in the last resort's own event, not here.
+        speaker, calls = turn[0], head.get("tool_calls") or []
+        theirs = calls if kept is None else [calls[k] for k in kept]
+        if speaker.get("content") != head.get("content") or any(
+                call["function"]["name"] == "think" and ours["function"]["arguments"] != call["function"]["arguments"]
+                for ours, call in zip(speaker.get("tool_calls") or [], theirs)):
+            longest = max((len(word.encode("utf-8", "surrogatepass")) for word in own_words(speaker)), default=0)
+            trace("context_fitted", part="words", bound=min(limit, longest))
+        return turn
+
     def shown(turn: list[dict]) -> int:
         return sum(evidence_cost(turn[at]["content"]) for at, _ in originals)
 
@@ -951,15 +969,28 @@ def fit_exchange(turns: list[dict], fits: Callable[[list[dict]], bool]) -> list[
             if shown(loud[1]) < prompt_size([head], []) - prompt_size([speaker], []):
                 quiet = shortened(speaker, crowded=loud[1] != cut(head, loud[0]), others=loud[0])
                 if quiet is not None and shown(quiet[1]) > shown(loud[1]):
-                    fitted = with_words(head, sent(quiet)[1:], fits)
+                    limit, fitted = with_words(head, sent(quiet)[1:], fits)
                     # with_words() reads the think calls again, deeper in the stack: on Python 3.11 a
                     # call nested near the recursion limit can then parse otherwise. Send its turn only
                     # if it fits, and else this one, which does.
-                    return fitted if fits(fitted) else quiet[1]
+                    if not fits(fitted):
+                        limit, fitted = 200, quiet[1]
+                    return said(limit, fitted)
         return sent(loud)
     quiet = shortened(quieter(head, as_written=False))
-    if quiet is not None or loud is not None:
-        return sent(quiet if quiet is not None else loud)
+    if quiet is not None and quiet[0] is None:
+        # Every result is whole beside the words' start and end: the words take back the room they
+        # leave, beside as much of the summary of earlier work as `fits` holds, as on the paths
+        # above. That is its floor, or none on prepare_context's retry without it, where the words
+        # can take the whole room. Sent only if it fits (see above).
+        limit, fitted = with_words(head, quiet[1][1:], fits, as_written=False)
+        if not fits(fitted):
+            limit, fitted = 200, quiet[1]
+        return said(limit, fitted)
+    if quiet is not None:
+        return said(200, sent(quiet))
+    if loud is not None:
+        return sent(loud)
     if EVIDENCE_PAGE.get() is not None and any(names.get(i) in EVIDENCE_TOOLS for i in answers):
         # A reviewer turn with no room even for that keeps its calls and says which results had
         # none, rather than fold pages it never saw. Other agents fold, since rerunning their
@@ -971,7 +1002,7 @@ def fit_exchange(turns: list[dict], fits: Callable[[list[dict]], bool]) -> list[
             if i in results else m for i, m in enumerate(rest)]
         if fits(noted):
             trace("context_fitted", part="noted")
-            return noted
+            return said(200, noted)
         # Not even that: keep the longest run of evidence calls that fits, showing their pages if
         # it can and notes if not, and name every read dropped with the rest, to be repeated.
         if len(answers) == len(calls):
@@ -1023,7 +1054,7 @@ def fit_exchange(turns: list[dict], fits: Callable[[list[dict]], bool]) -> list[
                         best, low = turn, middle
                 if best is not None:
                     trace("context_fitted", part=part, kept=low, dropped=len(answers) - low)
-                    return best
+                    return said(200, best, evidence[:low])
     return None
 
 
@@ -1194,12 +1225,14 @@ def quieter(head: dict, limit: int = 200, as_written: bool = True) -> dict:
     return shorter
 
 
-def with_words(head: dict, results: list[dict], fits: Callable[[list[dict]], bool]) -> list[dict]:
-    """The assistant turn beside `results`, its own words cut no further than it takes to fit."""
+def with_words(head: dict, results: list[dict], fits: Callable[[list[dict]], bool],
+               as_written: bool = True) -> tuple[int, list[dict]]:
+    """The assistant turn beside `results`, its own words cut no further than it takes to fit, by
+    quieter() with `as_written`, and the limit quieter() cut them to."""
     def largest(low: int, high: int) -> int:          # the turn fits at low, and is taken not to at high
         while high - low > 1:
             middle = (low + high) // 2
-            if fits([quieter(head, middle)] + results):
+            if fits([quieter(head, middle, as_written)] + results):
                 low = middle
             else:
                 high = middle
@@ -1217,10 +1250,10 @@ def with_words(head: dict, results: list[dict], fits: Callable[[list[dict]], boo
             pass
     ends = sorted((n for n in lengths if n > low), reverse=True)
     for above, n in zip([whole] + ends, ends):
-        if fits([quieter(head, n)] + results):
+        if fits([quieter(head, n, as_written)] + results):
             low = largest(n, above)
             break
-    return [quieter(head, low)] + results
+    return low, [quieter(head, low, as_written)] + results
 
 
 def prepare_context(system: str, task: str, summary: str, turns: list[dict], plan: str,
@@ -1478,9 +1511,11 @@ def page_fits(text: str, tool_name: str) -> bool:
     reads, words, others = EVIDENCE_TURN.get()
     share = max(1, reads)
     # Up to three reads split the room kept for three, envelopes they leave unused included, less
-    # what the turn's own words and other calls add. Beside other results a read gets the common
-    # bound fit_exchange would cut the turn to: a smaller result is charged in full, a larger one
-    # only up to that bound. Every read keeps at least a third.
+    # what the turn's other calls add and its own words at their start and end (see _run_agent):
+    # whether the rest of the words gives way to the pages, or the pages to it, is fit_exchange's
+    # rule. Beside other results a read gets the common bound fit_exchange would cut the turn to: a
+    # smaller result is charged in full, a larger one only up to that bound. Every read keeps at
+    # least a third.
     room = pages + page_overhead(3) - page_overhead(share) - max(0, words - TURN_WORDS)
     if others:
         budget, high = 0, max(room, 0) + 1
@@ -1648,7 +1683,9 @@ REJECTED = ("An independent reviewer rejected the answer:\n{verdict}\n\n"
 
 def page_overhead(pages: int) -> int:
     """Request bytes that `pages` evidence reads in one reviewer turn add besides the pages
-    themselves: the turn's tool calls and each result's message envelope."""
+    themselves: the turn's tool calls and each result's message envelope. A call is priced at its
+    worst, with a 64-character id and a 7-digit index and 8-digit offset, so calls with shorter
+    ids are overcharged; with_shortened's threshold was tuned with this price."""
     call = {"id": "call_" + "0" * 59, "type": "function",
             "function": {"name": "read_evidence", "arguments": json.dumps({"index": 10 ** 6, "offset": 10 ** 7})}}
     exchange = [{"role": "assistant", "content": None, "tool_calls": [call] * pages}]
@@ -1669,8 +1706,9 @@ def review(task: str, answer: str, effort: str) -> str:
                 f"\n\n[Runtime-observed tool activity]\n{activity}")
 
     # Fit the brief and the evidence reads to the room this reviewer really has: its request
-    # limit at this effort, minus its fixed prompt, its own words, three reads' calls and
-    # envelopes, and the start and end of the summary of pages already read. The brief takes at
+    # limit at this effort, minus its fixed prompt, the start and end of its own words, three
+    # reads' calls and envelopes, and the start and end of the summary of pages already read. The
+    # rest of its words competes with the pages, as fit_exchange's rule decides. The brief takes at
     # most half of that room and the rest holds three pages; one or two reads in a turn share
     # it, and every read gets at least a third.
     level = EFFORTS[effort]
@@ -1839,14 +1877,17 @@ def _run_agent(task: str, system: str, tool_names: list[str], label: str,
                 continue
             token = None
             if group is reads:
-                # What the turn adds besides its reads: its text, every other call and envelope, the
-                # think results; the other results' sizes are charged by page_fits.
+                # What the turn adds besides its reads: every other call and envelope, the think
+                # results, and its text and thoughts as quieter() cuts them, to their start and end.
+                # The rest of the words is not charged here: fit_exchange keeps it where the pages
+                # beside it show as much as cutting it would free, and cuts it where they show less.
+                # The other results' sizes are charged by page_fits.
                 thinks = [i for i in others if calls[i]["name"] == "think"]
-                words = prompt_size([{"role": "assistant", "content": text or None, "tool_calls": [
+                words = prompt_size([quieter({"role": "assistant", "content": text or None, "tool_calls": [
                     {"id": calls[i]["id"], "type": "function",
                      "function": {"name": calls[i]["name"], "arguments": calls[i]["arguments"]}}
-                    for i in others]}] + [{"role": "tool", "tool_call_id": calls[i]["id"],
-                                           "content": outcomes[i][0] if i in thinks else ""} for i in others], [])
+                    for i in others]})] + [{"role": "tool", "tool_call_id": calls[i]["id"],
+                                            "content": outcomes[i][0] if i in thinks else ""} for i in others], [])
                 sizes = tuple(len(json.dumps(outcomes[i][0])) - 2 for i in others if i not in thinks)
                 token = EVIDENCE_TURN.set((len(reads), words, sizes))
             try:
