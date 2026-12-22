@@ -3042,6 +3042,171 @@ class ReviewEvidenceTests(unittest.TestCase):
         self.assertIn("characters clipped", row["result"])
         self.assertEqual(json.dumps(self.budget.observations), original)
 
+    def test_a_call_nested_too_deep_to_read_is_answered_not_raised(self):
+        # json.loads raises RecursionError, not ValueError, on arguments nested deeper than the stack
+        # holds: on Windows from about 990 levels on Python 3.11, and from about 9,600 levels of
+        # objects and 11,300 of arrays on 3.14. The call is answered with an error the model can act
+        # on, and is not counted as one that ran.
+        seen = Counter()
+        with self.nested_too_deep():
+            result = self.h.execute({"name": "read_file", "arguments": "[" * 1000}, self.h.REGISTRY, seen)
+        self.assertEqual(result, self.h.TOO_DEEP)
+        self.assertEqual(seen, Counter())
+
+    def test_a_run_goes_on_after_a_call_nested_too_deep_to_read(self):
+        # Raised out of execute(), the error ended the run, and a reviewer's ended the run it reviewed.
+        for agent, tool in (("main", "read_file"), ("reviewer", "read_evidence")):
+            with self.subTest(agent=agent):
+                replies = iter([self.h.Reply("", [{"id": "deep", "name": tool, "arguments": "[" * 1000}]),
+                                self.h.Reply("PASS", [])])
+                told = []
+
+                def model(messages, tools, max_tokens=4096, extras=None, replies=replies, told=told):
+                    told.extend(m["content"] for m in messages if m["role"] == "tool")
+                    return next(replies)
+                with self.nested_too_deep(), patch.object(self.h, "call_model", side_effect=model):
+                    if agent == "main":
+                        answer = self.h.run_agent("check it", "system", ["read_file"], effort="low")
+                    else:
+                        answer = self.h.review("T" * 100, "A" * 100, "xhigh")
+                self.assertEqual(answer, "PASS")
+                self.assertEqual(told, [self.h.TOO_DEEP])
+
+    def test_a_call_whose_arguments_its_approver_cannot_write_out_is_answered_not_raised(self):
+        # Arguments nested deep enough can parse and then not be written again, as every approver
+        # (app/server.py, code_cli.py, deliver.py) writes them to ask: on Windows, from about 10,400
+        # levels of arrays and 6,200 of objects on Python 3.14, whose json.dumps needs more stack than
+        # json.loads, and in the last level or two json.loads reads on 3.11, as an approver writes
+        # them a few frames deeper. The call does not run, is answered with an error, and is counted,
+        # as a denied call is.
+        ran, seen = [], Counter()
+        tool = self.h.Tool("demo__echo", "echo", {"type": "object"}, lambda **args: ran.append(args) or "ran",
+                           needs_approval=True, strict=False)          # as mcp_bridge registers a tool
+
+        def operator(name, args):                 # an approver, which writes the arguments out to ask
+            if "nested" in args:                  # and cannot, as json.dumps cannot where they are too deep
+                raise RecursionError("maximum recursion depth exceeded while encoding a JSON object")
+            return True
+        with patch.object(self.h, "AUTO_APPROVE", False), patch.object(self.h, "ask_operator", operator):
+            results = [self.h.execute({"name": "demo__echo", "arguments": arguments}, {"demo__echo": tool}, seen)
+                       for arguments in ('{"nested": [[1]]}', '{"flat": 1}')]
+        self.assertEqual(results, [self.h.TOO_DEEP, "ran"])
+        self.assertEqual(list(seen.values()), [1, 1])            # each call counted once, the refused one too
+        self.assertEqual(ran, [{"flat": 1}])
+
+    def summariser_prompt(self, turns, review):
+        """The prompt compact() sends the summariser to fold all of `turns`, during a review or not."""
+        prompts = []
+
+        def summariser(messages, tools, max_tokens=4096, extras=None):
+            prompts.append(messages[0]["content"])
+            return self.h.Reply("SUMMARY", [])
+        token = self.h.EVIDENCE_PAGE.set((4000, 1333)) if review else None
+        try:
+            with patch.object(self.h, "call_model", side_effect=summariser):
+                self.h.compact(turns, "", keep_recent=0)
+        finally:
+            if token is not None:
+                self.h.EVIDENCE_PAGE.reset(token)
+        return prompts[0]
+
+    def test_compaction_shows_the_summariser_the_text_a_turn_sent_beside_its_calls(self):
+        # The text comes first, then the calls as before; a turn with only calls or only text is
+        # written as before. Another agent's text keeps at most 1,500 bytes, as each message does,
+        # and a reviewer's here keeps all of it.
+        text = "Decision: the bug is in parser.py line 42; next I patch it and rerun pytest."
+        long = "Prüfe die nächste Datei, bevor ich antworte. " * 70                  # 3,290 bytes
+        call = {"id": "c0", "type": "function", "function": {"name": "read_file", "arguments": '{"path": "parser.py"}'}}
+        bare = {"id": "c1", "type": "function", "function": {"name": "list_dir", "arguments": '{"path": "."}'}}
+        last = {"id": "c2", "type": "function", "function": {"name": "read_file", "arguments": '{"path": "notes.md"}'}}
+        turns = [{"role": "assistant", "content": text, "tool_calls": [call]},
+                 {"role": "tool", "tool_call_id": "c0", "content": "def parse(x): return x[1:]"},
+                 {"role": "assistant", "content": None, "tool_calls": [bare]},
+                 {"role": "tool", "tool_call_id": "c1", "content": "parser.py"},
+                 {"role": "assistant", "content": long, "tool_calls": [last]},
+                 {"role": "tool", "tool_call_id": "c2", "content": "notes"},
+                 {"role": "assistant", "content": "Done: parser.py is fixed."}]
+
+        def dumped(value):
+            return json.dumps(value, ensure_ascii=False)
+        for review in (False, True):
+            with self.subTest(review=review):
+                lines = self.summariser_prompt(turns, review).split("\n\n", 1)[1].split("\n")
+                self.assertEqual(lines[0], "assistant: " + dumped(text) + " " + dumped([call]))
+                self.assertEqual(lines[2], "assistant: " + dumped([bare]))
+                self.assertEqual(lines[-1], "assistant: " + dumped("Done: parser.py is fixed."))
+                shown = self.h.clip_bytes(dumped(long), 10 ** 6 if review else 1500)
+                self.assertIn("assistant: " + shown + " " + dumped([last]), "\n".join(lines))
+
+    def test_text_beside_calls_takes_only_the_room_the_summariser_has_left(self):
+        # Written at the cost of the rest, the text could push the transcript past the summariser's
+        # prompt, which is then clipped and halved: eight reviewer turns of 2,000 characters, each
+        # beside a 2,000-byte page, showed 5,932 or 7,087 bytes of their pages that way, where 12,032
+        # fit without the text. The text takes only the room the rest leaves, every text cut to the
+        # same bound, the longest that fits, and the rest is shown as it is without the text.
+        limit = self.h.CONTEXT_WINDOW - min(4096, self.h.CONTEXT_WINDOW // 2) - 4096
+
+        def history(turns, words):
+            out = []
+            for n in range(turns):
+                body = "".join(f"tests/test_{n}_{m}.py passed\n" for m in range(76))
+                page = self.h.json_text({"index": n, "offset": 0, "content": body, "next_offset": None,
+                                         "total_chars": len(body)})
+                out += [{"role": "assistant", "content": words, "tool_calls": [
+                            {"id": f"r{n}", "type": "function", "function": {
+                                "name": "read_evidence", "arguments": json.dumps({"index": n, "offset": 0})}}]},
+                        {"role": "tool", "tool_call_id": f"r{n}", "content": page}]
+            return out
+        words = (WORDS * 30)[:2000]
+        for review, turns in ((True, 8), (False, 12)):
+            with self.subTest(review=review):
+                bare = self.summariser_prompt(history(turns, None), review)
+                worded = self.summariser_prompt(history(turns, words), review)
+                part = worded.split("assistant: ", 2)[1].split(' [{"id": "r0"', 1)[0]
+                self.assertEqual((part[:40], part[-40:]), (json.dumps(words)[:40], json.dumps(words)[-40:]))
+                self.assertIn("[context clipped]", part)                 # cut, as the room is short
+                self.assertEqual(worded.replace("assistant: " + part + " ", "assistant: "), bare)
+                self.assertLessEqual(self.h.prompt_size([{"role": "user", "content": worded}], []), limit)
+                longer = self.h.clip_bytes(json.dumps(words), len(part.encode("utf-8")) + 1)
+                more = bare.replace('assistant: [{"id": "r', "assistant: " + longer + ' [{"id": "r')
+                self.assertGreater(self.h.prompt_size([{"role": "user", "content": more}], []), limit)
+        with self.subTest(review=True, turns=2):
+            # Two reviewer turns of 8,000 characters: each text is cut to the reviewer's even share of
+            # the room, a quarter for one message of four, though both would fit whole.
+            essay = (WORDS * 110)[:8000]
+            bare = self.summariser_prompt(history(2, None), True)
+            instruction = bare[:bare.index("\n\n") + 2]
+            per = (limit - self.h.prompt_size([{"role": "user", "content": instruction}], [])) // 4
+            self.assertGreater(len(json.dumps(essay)), per)
+            cut = self.h.clip_bytes(json.dumps(essay), per)
+            self.assertEqual(self.summariser_prompt(history(2, essay), True),
+                             bare.replace('assistant: [{"id": "r', "assistant: " + cut + ' [{"id": "r'))
+            whole = bare.replace('assistant: [{"id": "r', "assistant: " + json.dumps(essay) + ' [{"id": "r')
+            self.assertLessEqual(self.h.prompt_size([{"role": "user", "content": whole}], []), limit)
+        with self.subTest(review=False, turns=20):
+            # Twenty other-agent turns: the transcript does not fit even without the text, so no text
+            # is shown and the prompt is the one without it.
+            bare = self.summariser_prompt(history(20, None), False)
+            self.assertEqual(self.summariser_prompt(history(20, words), False), bare)
+            lines = [m["role"] + ": " + self.h.clip_bytes(json.dumps(m.get("tool_calls") or m.get("content"),
+                                                                   ensure_ascii=False), 1500)
+                     for m in history(20, None)]
+            self.assertGreater(self.h.prompt_size([{"role": "user", "content": "\n".join(lines)}], []), limit)
+
+    def test_compaction_writes_a_lone_surrogate_with_escapes(self):
+        # clip_bytes cannot encode text holding a lone surrogate, so compaction raised on a turn of
+        # text alone holding one, and showing the text beside calls would add the same failure. Each
+        # such part is written with escapes instead, and only that part: the calls beside it are
+        # written as before.
+        call = {"id": "c0", "type": "function", "function": {"name": "read_file", "arguments": '{"path": "Prüfe.md"}'}}
+        turns = [{"role": "assistant", "content": "Prüfe \ud83d", "tool_calls": [call]},
+                 {"role": "tool", "tool_call_id": "c0", "content": "ok"},
+                 {"role": "assistant", "content": "Fertig \udc00"}]
+        lines = self.summariser_prompt(turns, False).split("\n\n", 1)[1].split("\n")
+        self.assertEqual(lines[0], "assistant: " + json.dumps("Prüfe \ud83d") + " "
+                         + json.dumps([call], ensure_ascii=False))
+        self.assertEqual(lines[-1], "assistant: " + json.dumps("Fertig \udc00"))
+
 
 if __name__ == "__main__":
     unittest.main()

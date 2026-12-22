@@ -647,6 +647,9 @@ def printable(text: str) -> str:
     return CONTROL.sub("", text.replace("\r\n", "\n").replace("\r", "\n"))
 
 
+TOO_DEEP = "ERROR: arguments are nested too deep. Send the call again with flatter arguments."
+
+
 def execute(call: dict, allowed: dict[str, Tool], seen: Counter) -> str:
     """Run one tool call. Every failure returns text the model can act on."""
     name, raw = call["name"], call["arguments"] or "{}"
@@ -658,6 +661,8 @@ def execute(call: dict, allowed: dict[str, Tool], seen: Counter) -> str:
             raise ValueError("arguments must be a JSON object")
     except ValueError as err:
         return f"ERROR: arguments are not valid JSON ({err}). Send the call again."
+    except RecursionError:                    # nested deeper than json.loads reaches on this stack
+        return TOO_DEEP
     t = allowed[name]
     fingerprint = name + hashlib.sha1(raw.encode()).hexdigest()
     seen[fingerprint] += 1
@@ -666,7 +671,11 @@ def execute(call: dict, allowed: dict[str, Tool], seen: Counter) -> str:
                 "Try a different approach or give your final answer.")
     time_left(120)
     # Keep shell approval with argv parsing to avoid a second parse changing execution mode.
-    if t.name != "run_shell" and not approved(t, args):
+    try:
+        refused = t.name != "run_shell" and not approved(t, args)
+    except RecursionError:                    # an approver writes them out to ask, which can take
+        return TOO_DEEP                       # more stack than reading them did
+    if refused:
         time_left(120)
         return denial(t)
     time_left(120)
@@ -708,6 +717,23 @@ def clip_bytes(text: str, limit: int) -> str:
             + raw[-(remaining - first):].decode("utf-8", errors="ignore"))
 
 
+def transcript_entry(message: dict, per: int, words: int = 0) -> str:
+    """A message as compact() shows it to the summariser: its tool calls, or else its content, as
+    JSON cut to `per` bytes, and before the calls the text sent beside them, cut to `words` bytes
+    (none at 0). A part holding a lone surrogate, which clip_bytes cannot encode, is written with
+    every character outside ASCII escaped."""
+    def shown(value, limit: int) -> str:
+        try:
+            return clip_bytes(json.dumps(value, ensure_ascii=False), limit)
+        except UnicodeError:
+            return clip_bytes(json.dumps(value), limit)
+    text, calls = message.get("content"), message.get("tool_calls")
+    entry = shown(calls or text, per)
+    if text and calls and words:
+        entry = shown(text, words) + " " + entry
+    return entry
+
+
 def compact(turns: list[dict], summary: str, keep_recent: int = KEEP_RECENT) -> tuple[list[dict], str]:
     if keep_recent:
         keep_recent = max(keep_recent, last_exchange(turns))    # never split the newest exchange
@@ -727,11 +753,12 @@ def compact(turns: list[dict], summary: str, keep_recent: int = KEEP_RECENT) -> 
         raise ValueError("LLM_CONTEXT_WINDOW leaves no room for a compaction prompt")
     available = limit - overhead
 
-    def transcript_at(per: int) -> str:
-        lines = [m["role"] + ": "
-                 + clip_bytes(json.dumps(m.get("tool_calls") or m.get("content"),
-                                        ensure_ascii=False), per) for m in old]
+    def transcript_at(per: int, words: int = 0) -> str:
+        lines = [m["role"] + ": " + transcript_entry(m, per, words) for m in old]
         return (f"Earlier summary: {summary}\n\n" if summary else "") + "\n".join(lines)
+
+    def fits(transcript: str) -> bool:
+        return prompt_size([{"role": "user", "content": instruction + transcript}], []) <= limit
 
     # A reviewer's summary is all it keeps of the pages it read, so during a review the summariser
     # sees as much of each message as its prompt holds; other agents keep 1,500 bytes of each.
@@ -739,9 +766,21 @@ def compact(turns: list[dict], summary: str, keep_recent: int = KEEP_RECENT) -> 
     if EVIDENCE_PAGE.get() is not None:
         per = max(1500, (available - len(summary.encode("utf-8"))) // len(old))
     transcript = transcript_at(per)
-    while per > 1500 and prompt_size([{"role": "user", "content": instruction + transcript}], []) > limit:
+    while per > 1500 and not fits(transcript):
         per = max(1500, per * 3 // 4)
         transcript = transcript_at(per)
+    if any(m.get("content") and m.get("tool_calls") for m in old) and fits(transcript):
+        # The text a turn sent beside its calls takes only the room the rest leaves, so nothing else
+        # is cut for it: every such text is cut to one bound, at most `per` bytes, the largest the
+        # bisection finds at which the transcript fits. Where it does not fit without them, none is shown.
+        low, high = 0, per + 1
+        while high - low > 1:
+            middle = (low + high) // 2
+            if fits(transcript_at(per, middle)):
+                low = middle
+            else:
+                high = middle
+        transcript = transcript_at(per, low)
     prompt = instruction + clip_bytes(transcript, available)
     while prompt_size([{"role": "user", "content": prompt}], []) > limit:
         available //= 2
