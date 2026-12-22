@@ -7,6 +7,8 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -302,6 +304,95 @@ class CheckpointTests(unittest.TestCase):
         budget = self.fresh_budget()
         self.h.load_checkpoint(self.task)
         self.assertEqual(budget.observations, [self.row])
+
+    def drafts(self):
+        return sorted(p.name for p in self.h.CHECKPOINT_DIR.iterdir() if p.suffix == ".tmp")
+
+    def test_two_runs_saving_one_key_at_once_each_publish_a_whole_checkpoint(self):
+        # One task without a run id, or one run id twice: the second run saves while the first
+        # is between writing its draft and publishing it. With one draft name for the key, the
+        # second wrote into the first's draft and renamed it away, and the first save failed.
+        second = self.h.RunBudget(self.h.EFFORTS["medium"])
+        second.observations = [self.row | {"result": "the second run"}]
+        self.budget.observations = [self.row | {"result": "the first run"}]
+        real_replace, interleaved, published = Path.replace, [], []
+
+        def replace(draft, target):
+            if not interleaved:                             # the first run's rename, held back
+                interleaved.append(draft.name)
+                token = self.h.BUDGET.set(second)
+                try:
+                    self.h.save_checkpoint(self.task, "second run", [{"role": "assistant", "content": "second"}])
+                finally:
+                    self.h.BUDGET.reset(token)
+                published.append(json.loads(target.read_text(encoding="utf-8"))["summary"])
+            return real_replace(draft, target)
+
+        with patch.object(Path, "replace", replace):
+            self.h.save_checkpoint(self.task, "first run", self.turns)
+        state = json.loads(self.h.checkpoint_file(self.task).read_text(encoding="utf-8"))
+        self.assertEqual(published, ["second run"])
+        self.assertEqual((state["summary"], state["turns"]), ("first run", self.turns))
+        self.assertEqual([row["result"] for row in self.inspect(state)], ["the first run"])
+        self.assertEqual(self.drafts(), [])
+
+    def test_a_save_that_fails_leaves_no_draft(self):
+        self.save()
+        with patch.object(Path, "replace", side_effect=OSError("fixture publication failure")):
+            with self.assertRaises(OSError):
+                self.save()
+        with self.assertRaises(TypeError):                  # fails part-way through the draft
+            self.h.save_checkpoint(self.task, "Retained summary", [{"role": "tool", "content": object()}])
+        self.assertEqual(self.drafts(), [])
+        self.assertEqual(self.h.load_checkpoint(self.task)["summary"], "Retained summary")
+
+    def test_a_run_removes_only_its_keys_drafts_that_a_crash_left(self):
+        folder = self.h.CHECKPOINT_DIR
+        folder.mkdir(parents=True)
+        key = self.h.checkpoint_file(self.task).stem
+        names = {"crashed": f"{key}.{'a' * 32}.tmp", "shared, from before": f"{key}.tmp",
+                 "being written": f"{key}.{'b' * 32}.tmp", "another key's": f"{key}.v2.{'c' * 32}.tmp",
+                 "another key's shared": f"{key}.v2.tmp", "not a draft": f"{key}.notes.tmp"}
+        old = time.time() - 2 * 86400                       # long past any save's moment
+        for label, name in names.items():
+            (folder / name).write_text("draft", encoding="utf-8")
+            if label != "being written":
+                os.utime(folder / name, (old, old))
+        self.save()
+        self.assertEqual({label for label, name in names.items() if (folder / name).exists()},
+                         {"being written", "another key's", "another key's shared", "not a draft"})
+
+    def test_a_resumed_run_also_removes_its_keys_drafts_that_a_crash_left(self):
+        # After a crash the run is resumed: it has its journal from the checkpoint before its
+        # first save, and that save must still remove the drafts the crash left.
+        self.save()
+        key = self.h.checkpoint_file(self.task).stem
+        crashed = self.h.CHECKPOINT_DIR / f"{key}.{'a' * 32}.tmp"
+        writing = self.h.CHECKPOINT_DIR / f"{key}.{'b' * 32}.tmp"     # another run's, being written
+        for draft in (crashed, writing):
+            draft.write_text("draft", encoding="utf-8")
+        old = time.time() - 2 * 86400                       # long past any save's moment
+        os.utime(crashed, (old, old))
+        self.fresh_budget()                                 # the run resumed, as in a new process
+        call = {"id": "resumed", "name": "think", "arguments": '{"thought":"resumed"}'}
+        replies = [self.h.Reply("", [call]), self.h.Reply("done", [])]       # one step, then the answer
+        with patch.object(self.h, "call_model", side_effect=replies):
+            answer = self.h.run_agent(self.task, "fixture", ["think"], effort="medium", resume=True)
+        self.assertEqual(answer, "done")
+        state = json.loads(self.h.checkpoint_file(self.task).read_text(encoding="utf-8"))
+        self.assertEqual((state["turns"][:1], len(state["turns"])), (self.turns, 3))   # resumed, then saved
+        self.assertEqual(self.drafts(), [writing.name])
+
+    def test_a_save_waits_while_another_run_has_the_checkpoint_open(self):
+        # Windows refuses to replace a file that is open, as it is for a moment while a run
+        # sharing the key reads it to resume or replaces it with its own.
+        self.save()
+        reader = self.h.checkpoint_file(self.task).open("rb")
+        self.addCleanup(reader.close)
+        threading.Timer(0.3, reader.close).start()
+        self.turns = [{"role": "assistant", "content": "a later step"}]
+        self.assertEqual(self.save()["turns"], self.turns)
+        self.assertEqual(self.drafts(), [])
 
     def test_conflicting_in_memory_evidence_is_not_silently_replaced(self):
         self.budget.observations = [dict(self.row)]

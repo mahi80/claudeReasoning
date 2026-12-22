@@ -511,7 +511,7 @@ that GPU, so it cannot decide its own start.
 | `LLM_CONTEXT_WINDOW` | `32768` | Match the server's `--max-model-len`; requests reserve reply and template space |
 | `AGENT_WORKSPACE` | `workspace` | File-tool boundary and shell working directory; approved shell commands are not jailed |
 | `AGENT_SKILLS` | `skills` | Folder of `<name>/SKILL.md` |
-| `AGENT_TRACE` | `trace.jsonl` | One JSON line per model call and tool call |
+| `AGENT_TRACE` | `trace.jsonl` | One JSON line per model call and tool call; processes sharing the file take turns, so each line is written whole |
 | `AGENT_CHECKPOINTS` | `checkpoints` | Saved state for `--resume` |
 | `AGENT_MAX_STEPS` | `0` | Lowers the step cap for every effort level; `0` keeps each level's own cap |
 | `AGENT_CONTEXT_BUDGET` | `24000` | Soft message-size estimate for compaction; the context-window preflight also includes schemas |
