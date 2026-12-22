@@ -16,8 +16,8 @@ class Result:
     review: str = ""
 
 
-def configure(path: str) -> None:
-    dt.register(path, checks_only=True)
+def configure(path: str, programs: dict[str, str] | None = None) -> None:
+    dt.register(path, checks_only=True, programs=programs)
     if not dt.required().gate:
         dt.close()
         raise ValueError("Coding requires at least one operator-configured gate check")

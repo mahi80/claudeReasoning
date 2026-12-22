@@ -175,11 +175,16 @@ def eval_tools(registered: list[str]) -> list[str]:
     return h.ORCHESTRATOR_TOOLS + [name for name in registered if name == "run_checks"]
 
 
+# A check whose program is python or python3 runs with this interpreter, whatever PATH holds. The
+# config is loaded with this map, so the loader looks up and checks this interpreter, not PATH's.
+PYTHON = {"python": sys.executable, "python3": sys.executable}
+
+
 def prepare_checks(config) -> None:
     """Make the config's checks runnable here: this interpreter for 'python', every program present."""
     for name, check in list(config.checks.items()):
         argv = list(check.argv)
-        if argv[0] in ("python", "python3"):
+        if argv[0] in PYTHON:
             argv[0] = sys.executable
             config.checks[name] = type(check)(check.name, tuple(argv), check.timeout, check.env)
         elif shutil.which(argv[0]) is None:
@@ -287,9 +292,9 @@ if __name__ == "__main__":
             import delivery_tools
             if args.coding:
                 import coding
-                coding.configure(args.delivery)
+                coding.configure(args.delivery, programs=PYTHON)
             else:
-                registered = delivery_tools.register(args.delivery, checks_only=True)
+                registered = delivery_tools.register(args.delivery, checks_only=True, programs=PYTHON)
                 tools = eval_tools(registered)
             prepare_checks(delivery_tools.CONFIG)
         reports = [main(args.tasks, args.repeats, level, args.shard, tools, assisted=args.assisted,
