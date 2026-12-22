@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import socket
+import subprocess
+import sys
 import threading
 import time
 import unittest
@@ -10,7 +13,7 @@ from unittest.mock import patch
 
 import httpx
 import uvicorn
-from coding_ui_fixture import Fixture
+from coding_ui_fixture import Fixture, ROOT
 import mock_integrations
 
 with socket.socket() as sock:
@@ -35,9 +38,9 @@ def post(message: str, mode: str = "coding"):
     return re.search(r'sse-connect="/runs/(\w+)/events"', response.text).group(1), response.text
 
 
-def events(run_id: str, callback=None):
+def events(run_id: str, callback=None, client=None, base=BASE):
     rows = []
-    with HTTP.stream("GET", BASE + f"/runs/{run_id}/events", timeout=40) as response:
+    with (client or HTTP).stream("GET", base + f"/runs/{run_id}/events", timeout=40) as response:
         kind, lines = "", []
         for line in response.iter_lines():
             if line.startswith("event: "):
@@ -216,7 +219,7 @@ class CodingAppTests(unittest.TestCase):
         self.assertEqual(rows[-1], ("done", "ok"))
         self.assertTrue(outcome(rows).startswith("<strong>Rejected</strong>"), outcome(rows))
         self.assertIn("Forged verdict", answer(rows))
-        self.assertTrue(set(kinds) <= {"status", "plan", "approval", "outcome", "answer", "done"}, kinds)
+        self.assertTrue(set(kinds) <= {"status", "plan", "approval", "outcome", "answer", "control", "done"}, kinds)
         for kind, text in rows:
             self.assertIsNone(s.h.CONTROL.search(text), (kind, text))
         raw = HTTP.get(BASE + f"/runs/{run}/events", timeout=40).text
@@ -250,6 +253,243 @@ class CodingAppTests(unittest.TestCase):
         self.assertNotIn("fixture-token", lines)
         self.assertNotIn("test-key", lines)
         self.assertNotIn("fixture-token", json.dumps(s.EXTRA_TOOLS))
+
+    def test_cancel_during_approval_then_resume_reaches_the_same_verified_result(self):
+        before = len(mock_integrations.CALLS)
+        replies = []
+        def cancel(kind, text):
+            if kind == "approval" and "hx-post" in text:
+                replies.append(HTTP.post(BASE + f"/runs/{run}/cancel").text)
+        with patch.object(s.h, "AUTO_APPROVE", True):
+            run, fragment = post("[scenario:coding] HTTP connectors cancel and resume")
+            self.assertIn(f'hx-post="/runs/{run}/cancel"', fragment)
+            rows = events(run, cancel)
+        self.assertEqual(replies, ["Cancelling after the current step"])
+        self.assertEqual(outcome(rows), "<strong>Cancelled</strong>")
+        self.assertTrue(answer(rows).startswith("Cancelled"), answer(rows))
+        self.assertIn(f'hx-post="/runs/{run}/resume"', dict(rows)["control"])
+        record = s.TASKS.get(run)
+        self.assertEqual((record["status"], record["attempts"], record["cancel_requested"]), ("cancelled", 1, True))
+        self.assertEqual(sum(call["method"] != "GET" for call in mock_integrations.CALLS[before:]), 0)
+        self.assertEqual(HTTP.post(BASE + f"/runs/{run}/cancel").status_code, 409)
+
+        def allow(kind, text):
+            if kind == "approval" and "hx-post" in text:
+                target = re.search(r'hx-post="([^"]+/allow)"', text).group(1)
+                replies.append(HTTP.post(BASE + target).text)
+        with patch.object(s.h, "AUTO_APPROVE", True):
+            resumed = HTTP.post(BASE + f"/runs/{run}/resume")
+            self.assertEqual(resumed.status_code, 200, resumed.text)
+            self.assertIn(f'sse-connect="/runs/{run}/events"', resumed.text)
+            self.assertIn("Resume (attempt 2)", resumed.text)
+            rows = events(run, allow)
+        self.assertTrue(outcome(rows).startswith("<strong>Accepted</strong>"), outcome(rows))
+        self.assertEqual(replies[-1], "Approved")
+        self.assertEqual(sum(call["method"] != "GET" for call in mock_integrations.CALLS[before:]), 1)
+        record = s.TASKS.get(run)
+        self.assertEqual((record["status"], record["attempts"], record["review"]), ("accepted", 2, "PASS"))
+        self.assertGreater(record["tokens"], 0)
+        trace = [json.loads(line) for line in (FIXTURE.state / "trace.jsonl").read_text().splitlines()]
+        self.assertTrue(any(row["event"] == "resume" and row["run"] == run and row["turns"] > 0 for row in trace))
+        self.assertEqual(HTTP.post(BASE + f"/runs/{run}/resume").status_code, 409)
+        self.assertNotIn(f'/runs/{run}/resume"', dict(rows)["control"])
+
+    def test_cancel_after_a_provider_write_preserves_evidence_and_never_repeats_the_write(self):
+        before = len(mock_integrations.CALLS)
+        published = s.h.record_publication
+        def cancel_after_publication(tool, result):
+            published(tool, result)
+            s.current_run().cancel()
+        def allow(kind, fragment):
+            if kind == "approval" and "hx-post" in fragment:
+                target = re.search(r'hx-post="([^"]+/allow)"', fragment).group(1)
+                self.assertEqual(HTTP.post(BASE + target).text, "Approved")
+        with patch.object(s.h, "record_publication", side_effect=cancel_after_publication):
+            run, _ = post("[scenario:coding] HTTP connectors completed write")
+            rows = events(run, allow)
+        self.assertEqual(outcome(rows), "<strong>Cancelled</strong>")
+        self.assertIn("Already sent to providers", answer(rows))
+        checkpoint = json.loads((FIXTURE.state / "checkpoints" / f"{run}.json").read_text())
+        self.assertEqual(checkpoint["format"], 2)
+        journal_id = checkpoint["evidence"]["journal"]
+        journal = FIXTURE.state / "checkpoints" / f"{run}-{journal_id}.evidence.jsonl"
+        evidence = [json.loads(line) for line in journal.read_text().splitlines()]
+        writes = [row for row in evidence if row["tool"] == "github__create_request"]
+        self.assertEqual(len(writes), 1)
+        self.assertTrue(json.loads(writes[0]["result"])["ok"])
+        s.RUNS.pop(run)
+        self.assertEqual(HTTP.post(BASE + f"/runs/{run}/resume").status_code, 200)
+        resumed = events(run)
+        self.assertTrue(outcome(resumed).startswith("<strong>Accepted</strong>"), outcome(resumed))
+        self.assertEqual(sum(call["method"] != "GET" for call in mock_integrations.CALLS[before:]), 1)
+        self.assertFalse(any(kind == "approval" and "hx-post" in fragment for kind, fragment in resumed))
+        checkpoint = json.loads((FIXTURE.state / "checkpoints" / f"{run}.json").read_text())
+        self.assertEqual(checkpoint["evidence"]["journal"], journal_id)
+        evidence = [json.loads(line) for line in journal.read_text().splitlines()]
+        self.assertEqual(sum(row["tool"] == "write_file" for row in evidence), 1)
+        self.assertEqual(sum(row["tool"] == "github__create_request" for row in evidence), 1)
+        self.assertEqual(s.TASKS.get(run)["review"], "PASS")
+
+    def test_cancel_during_a_running_gate_stops_it_and_resume_reruns_checks(self):
+        check_file = FIXTURE.state / "checks.json"
+        original = check_file.read_text()
+        flag = FIXTURE.workspace / "gate-started"
+        checks = json.loads(original)
+        program = "from pathlib import Path; import time; Path('gate-started').write_text('started'); time.sleep(60)"
+        checks["checks"]["tests"]["argv"] = [s.sys.executable, "-I", "-c", program]
+        checks["checks"]["tests"]["timeout"] = 90
+        try:
+            check_file.write_text(json.dumps(checks))
+            s.coding.configure(str(check_file))
+            with patch.object(s.h, "run_agent", return_value="Implemented addition"):
+                run, _ = post("[scenario:coding] HTTP cancel active final gate")
+                deadline = time.monotonic() + 10
+                while not flag.exists() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertTrue(flag.exists(), "the configured gate did not start")
+                started = time.monotonic()
+                self.assertEqual(HTTP.post(BASE + f"/runs/{run}/cancel").status_code, 200)
+                rows = events(run)
+                self.assertLess(time.monotonic() - started, 5)
+            self.assertEqual(outcome(rows), "<strong>Cancelled</strong>")
+            self.assertEqual(s.TASKS.get(run)["review"], "")
+        finally:
+            check_file.write_text(original)
+            s.coding.configure(str(check_file))
+        self.assertEqual(HTTP.post(BASE + f"/runs/{run}/resume").status_code, 200)
+        resumed = events(run)
+        self.assertTrue(outcome(resumed).startswith("<strong>Accepted</strong>"), outcome(resumed))
+        self.assertEqual(s.TASKS.get(run)["checks"][0]["exit"], 0)
+        self.assertEqual(s.TASKS.get(run)["review"], "PASS")
+
+    def test_cancel_while_queued_never_starts_the_task(self):
+        with patch.object(s.coding, "run") as coding_run:
+            s.WORKSPACE_LOCK.acquire()
+            try:
+                run, _ = post("[scenario:coding] queued cancel")
+                queued = s.RUNS[run]
+                with queued.changed:
+                    self.assertTrue(queued.changed.wait_for(
+                        lambda: ("status", "Waiting for the shared workspace") in queued.events, timeout=5))
+                self.assertEqual(s.TASKS.get(run)["status"], "queued")
+                self.assertEqual(HTTP.post(BASE + f"/runs/{run}/cancel").status_code, 200)
+                rows = events(run)
+            finally:
+                s.WORKSPACE_LOCK.release()
+        coding_run.assert_not_called()
+        self.assertEqual(outcome(rows), "<strong>Cancelled</strong>")
+        self.assertTrue(answer(rows).startswith("Cancelled"))
+        self.assertEqual(s.TASKS.get(run)["status"], "cancelled")
+
+    def test_restart_marks_tasks_interrupted_and_they_resume_from_the_page(self):
+        owner = {"tenant": "fixture-team", "user": "alice"}
+        s.TASKS.create("restarted01", owner, "server", "coding", "high", "[scenario:coding] HTTP after restart")
+        s.TASKS.update("restarted01", status="running")
+        self.assertIn("restarted01", s.TASKS.recover("server"))
+        page = HTTP.get(BASE + "/").text
+        self.assertIn("Interrupted &middot; attempt 1", page)
+        self.assertIn('hx-post="/runs/restarted01/resume"', page)
+        bob = httpx.Client(headers={"Authorization": "Bearer " + FIXTURE.other_token})
+        try:
+            self.assertNotIn("restarted01", bob.get(BASE + "/").text)
+            self.assertEqual(bob.post(BASE + "/runs/restarted01/resume").status_code, 404)
+            self.assertEqual(s.TASKS.get("restarted01")["status"], "interrupted")
+            self.assertEqual(HTTP.post(BASE + "/runs/restarted01/resume").status_code, 200)
+            rows = events("restarted01")
+            self.assertEqual(bob.post(BASE + "/runs/restarted01/cancel").status_code, 404)
+        finally:
+            bob.close()
+        self.assertTrue(outcome(rows).startswith("<strong>Accepted</strong>"), outcome(rows))
+        self.assertEqual(s.TASKS.get("restarted01")["attempts"], 2)
+        page = HTTP.get(BASE + "/").text
+        self.assertIn("Accepted &middot; attempt 2", page)
+
+    def test_process_restart_recovers_a_pending_task_and_replays_only_its_checkpoint(self):
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        base = f"http://127.0.0.1:{port}"
+        state = FIXTURE.state / "restart"
+        state.mkdir()
+        access = json.loads(FIXTURE.auth_config.read_text())
+        access["origin"] = base
+        auth = state / "access.json"
+        auth.write_text(json.dumps(access))
+        env = {**os.environ, "AGENT_CHAT_AUTH_CONFIG": str(auth),
+               "AGENT_CHECKPOINTS": str(state / "checkpoints"), "AGENT_TASKS": str(state / "tasks"),
+               "AGENT_TRACE": str(state / "trace.jsonl")}
+        client = httpx.Client(base_url=base, headers=FIXTURE.headers, timeout=10)
+        store = s.task_store.TaskStore(state / "tasks", FIXTURE.workspace)
+        process = None
+        def launch():
+            child = subprocess.Popen([sys.executable, "-m", "uvicorn", "server:app", "--app-dir", "app",
+                                      "--host", "127.0.0.1", "--port", str(port), "--log-level", "error"],
+                                     cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            deadline = time.monotonic() + 10
+            while child.poll() is None and time.monotonic() < deadline:
+                try:
+                    if client.get("/").status_code == 200:
+                        return child
+                except httpx.TransportError:
+                    pass
+                time.sleep(0.02)
+            child.terminate()
+            child.wait(timeout=10)
+            self.fail("restart fixture did not start")
+        before = len(mock_integrations.CALLS)
+        try:
+            process = launch()
+            response = client.post("/chat", data={"message": "[scenario:coding] HTTP connectors process restart",
+                                                 "mode": "coding", "effort": "high"})
+            self.assertEqual(response.status_code, 200, response.text)
+            run = re.search(r'sse-connect="/runs/(\w+)/events"', response.text).group(1)
+            with client.stream("GET", f"/runs/{run}/events", timeout=30) as stream:
+                for line in stream.iter_lines():
+                    if line.startswith("data: ") and 'hx-post=' in line:
+                        break
+                else:
+                    self.fail("the pending approval was not reached")
+            self.assertEqual(store.get(run)["status"], "running")
+            saved = json.loads((state / "checkpoints" / f"{run}.json").read_text())
+            self.assertEqual(saved["format"], 2)
+            process.kill()
+            process.wait(timeout=10)
+            process = launch()
+            self.assertEqual(store.get(run)["status"], "interrupted")
+            page = client.get("/").text
+            self.assertIn(f'hx-post="/runs/{run}/resume"', page)
+            self.assertIn("Interrupted &middot; attempt 1", page)
+            self.assertEqual(client.post(f"/runs/{run}/resume").status_code, 200)
+            approvals = []
+            def allow(kind, fragment):
+                if kind == "approval" and "hx-post" in fragment:
+                    target = re.search(r'hx-post="([^"]+/allow)"', fragment).group(1)
+                    approvals.append(client.post(target).text)
+            rows = events(run, allow, client=client, base=base)
+            self.assertEqual(approvals, ["Approved"])
+            self.assertTrue(outcome(rows).startswith("<strong>Accepted</strong>"), outcome(rows))
+            self.assertEqual((store.get(run)["status"], store.get(run)["attempts"]), ("accepted", 2))
+            self.assertEqual(sum(call["method"] != "GET" for call in mock_integrations.CALLS[before:]), 1)
+            trace = [json.loads(line) for line in (state / "trace.jsonl").read_text().splitlines()]
+            self.assertEqual(sum(row["event"] == "tool" and row["tool"] == "write_file" for row in trace), 1)
+            self.assertTrue(any(row["event"] == "resume" and row["turns"] > 0 for row in trace))
+            page = client.get("/").text
+            self.assertIn("tests: passed (exit=0", page)
+            self.assertIn("Independent review:<br>PASS", page)
+        finally:
+            client.close()
+            if process is not None and process.poll() is None:
+                process.terminate()
+                process.wait(timeout=10)
+
+    def test_unknown_and_foreign_tasks_cannot_be_cancelled_or_resumed(self):
+        for path in ("/runs/missing/cancel", "/runs/missing/resume", "/runs/..%2Fx/resume"):
+            self.assertEqual(HTTP.post(BASE + path).status_code, 404, path)
+        s.TASKS.create("cliowned01", {"tenant": "fixture-team", "user": "alice"}, "cli", "coding", "high", "terminal task")
+        s.TASKS.update("cliowned01", status="stopped")
+        self.assertEqual(HTTP.post(BASE + "/runs/cliowned01/resume").status_code, 404)
+        self.assertEqual(s.TASKS.get("cliowned01")["status"], "stopped")
 
 
 if __name__ == "__main__":

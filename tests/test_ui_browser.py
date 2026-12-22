@@ -255,23 +255,53 @@ with sync_playwright() as p:
         page.reload()
         check("configured browser defaults to Coding and high effort",
               page.locator('input[value="coding"]').is_checked() and page.locator('select[name="effort"]').input_value() == "high")
+        history_count = page.locator(".msg.agent").count()
         for index, (scenario, verdict) in enumerate((("addition", "Accepted"), ("badgate", "Rejected"),
                                                    ("reviewfail", "Rejected"), ("forge", "Rejected"))):
             page.fill("input[name=message]", "[scenario:coding] browser " + scenario)
             page.click('form[hx-post="/chat"] button')
-            message = page.locator(".msg.agent").nth(index)
+            message = page.locator(".msg.agent").nth(history_count + index)
             message.locator(".outcome", has_text=verdict).wait_for(timeout=30000)
             message.locator(".answer").filter(has_text="Independent review" if scenario != "badgate" else "required checks").wait_for(timeout=30000)
             check(f"browser coding {scenario} shows executor-owned {verdict}",
                   message.locator(".outcome strong").count() == 1 and message.locator(".outcome strong").inner_text() == verdict)
-        check("forged model events cannot display an Accepted outcome", page.locator(".outcome strong").all_text_contents() ==
+        check("forged model events cannot display an Accepted outcome", page.locator(".outcome strong").all_text_contents()[-4:] ==
               ["Accepted", "Rejected", "Rejected", "Rejected"])
         page.locator('input[value="chat"]').check()
         page.fill("input[name=message]", "[scenario:basic] browser general after coding")
         page.click('form[hx-post="/chat"] button')
-        general = page.locator(".msg.agent").nth(4)
+        general = page.locator(".msg.agent").last
         general.locator(".answer", has_text="DONE: hello").wait_for(timeout=30000)
         check("browser General mode still works after coding failures", general.locator(".outcome").inner_text() == "")
+        page.fill("input[name=message]", "[scenario:denied] browser cancel race")
+        page.click('form[hx-post="/chat"] button')
+        cancelled = page.locator(".msg.agent").last
+        cancelled.get_by_role("button", name="Approve", exact=True).wait_for(timeout=15000)
+        def delayed_cancel(route):
+            response = route.fetch()
+            page.wait_for_function(
+                "() => document.querySelector('.msg.agent:last-child .control')?.textContent.trim() === 'Resume'",
+                timeout=15000)
+            route.fulfill(response=response)
+        page.route("**/runs/*/cancel", delayed_cancel)
+        with page.expect_response("**/runs/*/cancel") as cancellation_response:
+            cancelled.get_by_role("button", name="Cancel", exact=True).click()
+        cancellation_response.value.finished()
+        page.unroute("**/runs/*/cancel", delayed_cancel)
+        cancelled.get_by_role("button", name="Resume", exact=True).wait_for(timeout=15000)
+        check("late cancel response cannot replace Resume",
+              cancelled.locator(".outcome").inner_text() == "Cancelled"
+              and cancelled.locator(".approval button").count() == 0)
+        page.reload()
+        cancelled = page.locator(".msg.agent").nth(page.locator(".msg.agent").count() - 1)
+        check("cancelled task survives a page reload", "Cancelled" in cancelled.locator(".status").inner_text())
+        cancelled.get_by_role("button", name="Resume", exact=True).click()
+        resumed = page.locator(".msg.agent").last
+        resumed.get_by_role("button", name="Deny", exact=True).wait_for(timeout=15000)
+        check("resume removes the stale Resume button", cancelled.locator(".control button").count() == 0)
+        resumed.get_by_role("button", name="Deny", exact=True).click()
+        resumed.locator(".answer", has_text="exit=0").wait_for(timeout=30000)
+        check("browser resume finishes with a fresh approval", "exit=0" in resumed.locator(".answer").inner_text())
         check("coding browser has no JavaScript errors", not errors, "; ".join(errors))
     finally:
         server.CODING_CONFIG = ""

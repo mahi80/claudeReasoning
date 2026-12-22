@@ -18,8 +18,10 @@ import delivery_tools
 import integrations
 import mini_harness as h
 import pod_manager
+import task_store
 
 EXIT = {"accepted": 0, "rejected": 1, "stopped": 2, "failed": 3}
+OWNER = {"tenant": "local", "user": "cli"}
 APPROVAL_TIMEOUT = float(os.environ.get("APPROVAL_TIMEOUT", "300"))
 
 
@@ -99,14 +101,15 @@ class Console:
 
 
 def interrupt_handler(console: Console, running: dict):
-    """Ctrl-C denies every approval and stops all agents of the run before the main thread unwinds."""
+    """Stop through the shared budget so a completed tool's result is checkpointed before exit."""
     def handle(signum, frame):
         console.interrupt()
         budget = running.get("budget")
         if budget is not None:
             with budget.lock:
                 budget.stopped = budget.stopped or "interrupt"
-        raise KeyboardInterrupt
+        else:
+            raise KeyboardInterrupt
     return handle
 
 
@@ -120,25 +123,59 @@ def progress(record: dict) -> None:
         print("Review: " + ("passed" if record["passed"] else "rejected"), file=sys.stderr, flush=True)
 
 
+def list_tasks(store: task_store.TaskStore) -> int:
+    for record in store.list(OWNER, "cli"):
+        stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime(record["updated"]))
+        task = " ".join(record["task"].split())
+        print(f"{record['id']}  {record['status']:<11}  attempt {record['attempts']}  {record['effort']:<6}  "
+              f"{stamp}  {task[:80]}", flush=True)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Verified coding tasks using the configured DeepSeek/OpenAI-compatible endpoint.")
     parser.add_argument("task", nargs="*")
     parser.add_argument("--interactive", action="store_true", help="read successive tasks; /exit quits")
     parser.add_argument("--config", default=os.environ.get("AGENT_DELIVERY_CONFIG", ""), help="operator-owned checks config outside the workspace")
-    parser.add_argument("--effort", choices=h.LADDER, default="high")
+    parser.add_argument("--effort", choices=h.LADDER, help="default: high, or the recorded effort when resuming")
     parser.add_argument("--run-id", default="")
-    parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--resume", action="store_true", help="continue a stopped, interrupted or failed task")
+    parser.add_argument("--force", action="store_true", help="resume a task still recorded as running after a crash")
+    parser.add_argument("--tasks", action="store_true", help="list recorded terminal tasks and exit")
     parser.add_argument("--result", default="", help="write the latest structured result outside the editable workspace")
     args = parser.parse_args(argv)
     initial = " ".join(args.task).strip()
+    try:
+        store = task_store.from_env(h.WORKSPACE, h.CHECKPOINT_DIR)
+    except ValueError as err:
+        parser.error(str(err))
+    if args.tasks:
+        return list_tasks(store)
     if not args.config:
         parser.error("--config or AGENT_DELIVERY_CONFIG is required")
-    if not initial and not args.interactive:
-        parser.error("a task or --interactive is required")
     if args.run_id and not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", args.run_id):
         parser.error("--run-id must contain 1-64 letters, digits, underscores or hyphens")
     if args.resume and (not args.run_id or args.interactive):
         parser.error("--resume requires --run-id and a one-shot task")
+    if args.force and not args.resume:
+        parser.error("--force only applies to --resume")
+    record = store.get(args.run_id) if args.run_id else None
+    if args.resume and record is None:
+        parser.error(f"unknown task {args.run_id}")
+    if record and (record["owner"] != OWNER or record["runner"] != "cli" or record["mode"] != "coding"):
+        parser.error(f"task {args.run_id} belongs to another client")
+    if args.resume and record:
+        if initial and initial != record["task"]:
+            parser.error("a resumed task keeps its recorded text; omit the task or repeat it exactly")
+        if record["status"] not in task_store.RESUMABLE | (task_store.ACTIVE if args.force else set()):
+            hint = "; add --force if that process has exited" if record["status"] in task_store.ACTIVE else ""
+            parser.error(f"task {args.run_id} is {record['status']} and cannot be resumed{hint}")
+        initial, args.effort = record["task"], args.effort or record["effort"]
+    elif record:
+        parser.error(f"task {args.run_id} already exists; use --resume or another --run-id")
+    args.effort = args.effort or "high"
+    if not initial and not args.interactive:
+        parser.error("a task or --interactive is required")
     if args.interactive and args.run_id:
         parser.error("interactive tasks get separate run IDs; --run-id is one-shot only")
     result_path = Path(args.result).resolve() if args.result else None
@@ -154,6 +191,7 @@ def main(argv: list[str] | None = None) -> int:
     if threading.current_thread() is threading.main_thread():
         old_handler = signal.signal(signal.SIGINT, interrupt_handler(console, running))
     status = 0
+    current = ""
     try:
         h.WORKSPACE.mkdir(parents=True, exist_ok=True)
         coding.configure(args.config)
@@ -181,26 +219,39 @@ def main(argv: list[str] | None = None) -> int:
                     break
                 if not message:
                     continue
-            token = h.RUN_ID.set(args.run_id or uuid.uuid4().hex[:12])
-            running["run"] = h.RUN_ID.get()
+            if pod_manager.POD_ID and not pod_manager.healthy():
+                print("Coding CLI requires an already-running model pod; it never starts or stops GPU billing.",
+                      file=sys.stderr)
+                return 3
+            current = args.run_id or uuid.uuid4().hex[:12]
+            if record:
+                store.claim_resume(current, force=args.force)
+            else:
+                store.create(current, OWNER, "cli", "coding", args.effort, message)
+            token = h.RUN_ID.set(current)
+            running["run"] = current
             budget_token = None
             try:
-                if pod_manager.POD_ID and not pod_manager.healthy():
-                    print("Coding CLI requires an already-running model pod; it never starts or stops GPU billing.",
-                          file=sys.stderr)
-                    return 3
-                running["budget"] = h.RunBudget(h.EFFORTS[args.effort])
-                budget_token = h.BUDGET.set(running["budget"])
+                store.update(current, status="running")
+                running["budget"] = budget = h.RunBudget(h.EFFORTS[args.effort])
+                budget_token = h.BUDGET.set(budget)
                 result = coding.run(message, effort=args.effort, resume=args.resume, extra_tools=tuple(tools))
-                print(f"{result.status.upper()} [{h.RUN_ID.get()}]\n{h.printable(result.answer)}", flush=True)
+                interrupted = console.interrupted.is_set()
+                state = "interrupted" if interrupted else result.status
+                store.update(current, status=state, answer=result.answer, checks=result.checks,
+                             review=result.review, tokens=budget.tokens)
+                print(f"{state.upper()} [{current}]\n{h.printable(result.answer)}", flush=True)
                 for row in result.checks:
                     print(f"Check {row['name']}: exit={row['exit']} ({row['seconds']}s)", flush=True)
                 if result.review:
                     print("Independent review:\n" + h.printable(h.clip(result.review, 2000)), flush=True)
+                if result.status in task_store.RESUMABLE:
+                    print(f"Resume with: python harness/code_cli.py --resume --run-id {current}", file=sys.stderr, flush=True)
                 if result_path:
-                    result_path.write_text(json.dumps({"run": h.RUN_ID.get(), "effort": args.effort,
+                    result_path.write_text(json.dumps({"run": current, "effort": args.effort,
                                                        **asdict(result)}, indent=2, ensure_ascii=True), encoding="utf-8")
-                status = EXIT[result.status]
+                status = 130 if interrupted else EXIT[result.status]
+                current = ""
                 running.clear()
             finally:
                 pod_manager.touch()
@@ -213,13 +264,16 @@ def main(argv: list[str] | None = None) -> int:
             message = ""
         return status
     except KeyboardInterrupt:
-        if "run" in running:
-            print(f"Interrupted run {running['run']}. Inspect workspace changes, then resume with the same "
-                  f"task: python harness/code_cli.py --resume --run-id {running['run']} TASK", file=sys.stderr)
+        if current:
+            store.update(current, status="interrupted", answer="Interrupted from the terminal.")
+            print(f"Interrupted. Inspect workspace changes, then resume with: "
+                  f"python harness/code_cli.py --resume --run-id {current}", file=sys.stderr)
         else:
             print("Interrupted.", file=sys.stderr)
         return 130
     except Exception as err:
+        if current:
+            store.update(current, status="failed", answer=f"Coding client failed: {type(err).__name__}")
         print(f"Coding client failed: {type(err).__name__}", file=sys.stderr)
         return 3
     finally:
