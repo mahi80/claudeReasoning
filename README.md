@@ -544,7 +544,8 @@ that GPU, so it cannot decide its own start.
 | `AGENT_MAX_COST_USD` | `0` | Optional estimated model-token cost limit, not GPU rental |
 | `LLM_INPUT_USD_PER_MILLION`, `LLM_OUTPUT_USD_PER_MILLION` | `0` | Endpoint token prices; both must be positive when a cost cap is set |
 | `AGENT_AUTO_APPROVE` | `0` | `1` skips approvals; only for a throwaway sandbox |
-| `RUNPOD_POD_ID`, `RUNPOD_API_KEY` | unset | Set both to let the pod manager start and stop the pod |
+| `RUNPOD_POD_ID`, `RUNPOD_API_KEY` | unset | Set both to let the pod manager start and stop the pod. A restricted key needs `pods:write`, and `pods:read` to look up the pod when Runpod refuses a start or stop |
+| `RUNPOD_API` | `https://api.runpod.io/v2` | Runpod REST API base URL; v1 (`rest.runpod.io/v1`) was retired on 15 November 2026 |
 | `LLM_HEALTH_URL` | the pod's proxy `/health` | Readiness check |
 | `POD_IDLE_SECONDS` | `900` | Stop the pod after this much quiet |
 | `POD_STOP_SETTLE_SECONDS` | `300` | After an accepted stop, how long a healthy reply is not taken as proof the pod is running again |

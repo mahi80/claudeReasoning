@@ -5,6 +5,8 @@ model runs on that GPU. Leave RUNPOD_POD_ID unset to manage nothing (local or al
 """
 from __future__ import annotations
 
+import http.client
+import json
 import logging
 import os
 import threading
@@ -13,7 +15,8 @@ import urllib.error
 import urllib.request
 from typing import Callable
 
-API = os.environ.get("RUNPOD_API", "https://rest.runpod.io/v1")
+# Runpod's REST API v2. v1 (rest.runpod.io/v1) was retired on 15 November 2026.
+API = os.environ.get("RUNPOD_API", "https://api.runpod.io/v2")
 POD_ID = os.environ.get("RUNPOD_POD_ID", "")
 RUNPOD_KEY = os.environ.get("RUNPOD_API_KEY", "")
 HEALTH_URL = (os.environ.get("LLM_HEALTH_URL")
@@ -46,16 +49,54 @@ def healthy() -> bool:
         return False
 
 
-def _action(action: str) -> tuple[int, str]:
-    """POST /pods/{id}/start or /stop on the Runpod REST API."""
-    request = urllib.request.Request(
-        f"{API}/pods/{POD_ID}/{action}", method="POST", data=b"",
-        headers={"Authorization": f"Bearer {RUNPOD_KEY}"})
+# v2 answers 409 to an action the pod's current status does not allow. In these statuses the
+# pod is already where the action would take it, or on its way there.
+ALREADY = {"start": {"PROVISIONING", "STARTING", "RUNNING"}, "stop": {"EXITED"}}
+
+
+def _call(method: str, path: str, body: dict | None = None) -> tuple[int, str]:
+    """One request about this pod to Runpod's REST API: (HTTP status, response text)."""
+    headers = {"Authorization": f"Bearer {RUNPOD_KEY}"}
+    data = None
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+        data = json.dumps(body).encode()
+    request = urllib.request.Request(f"{API}/pods/{POD_ID}{path}", method=method, data=data,
+                                     headers=headers)
     try:
         with urllib.request.urlopen(request, timeout=30) as reply:
             return reply.status, reply.read().decode(errors="replace")
     except urllib.error.HTTPError as err:
-        return err.code, err.read().decode(errors="replace")
+        with err:
+            return err.code, err.read().decode(errors="replace")
+
+
+def _pod_status() -> str:
+    """The pod's status from GET /pods/{id}, such as RUNNING or EXITED; "" if unreadable."""
+    try:
+        code, text = _call("GET", "")
+        pod = json.loads(text) if 200 <= code < 300 else None
+    except (OSError, ValueError, http.client.HTTPException):
+        return ""
+    status = pod.get("status") if isinstance(pod, dict) else None
+    return status if isinstance(status, str) else ""
+
+
+def _action(action: str) -> tuple[int, str]:
+    """POST /pods/{id}/action with {"action": "start"} or {"action": "stop"}: (status, text).
+
+    A start refused (409) because the pod is already provisioning, starting or running, or a
+    stop refused because it has already exited, finds the pod where the action would take
+    it, so it counts as accepted: the answer is 200, with the pod's status, such as RUNNING,
+    as its text. Any other 409 stays a 409 with Runpod's reply: a start refused for the
+    account's GPU or vCPU limits, say, or one whose pod status cannot be read.
+    """
+    code, text = _call("POST", "/action", {"action": action})
+    if code == 409:
+        status = _pod_status()
+        if status in ALREADY.get(action, ()):
+            return 200, status
+    return code, text
 
 
 def touch() -> None:
@@ -80,7 +121,7 @@ def ensure_ready(notify: Callable[[str], None] = lambda text: None) -> None:
             return
         notify("Starting the GPU pod. Loading the model can take several minutes.")
         try:
-            status, _ = _action("start")
+            status, text = _action("start")
         except Exception:
             _start_unconfirmed = True     # Runpod may have acted before the reply was lost
             raise
@@ -97,6 +138,11 @@ def ensure_ready(notify: Callable[[str], None] = lambda text: None) -> None:
                 touch()
                 return
             time.sleep(POLL_SECONDS)
+        if text in ALREADY["start"]:      # Runpod refused the start: the pod was already up
+            raise TimeoutError(
+                f"GPU pod not healthy after {START_TIMEOUT:.0f}s. Runpod reported the pod "
+                f"already {text} (HTTP 409), and its model did not answer /health within that "
+                "time. Check the pod log and LLM_HEALTH_URL.")
         raise TimeoutError(
             f"GPU pod not healthy after {START_TIMEOUT:.0f}s. Runpod accepted the start "
             f"(HTTP {status}). Check GPU capacity and the pod log.")

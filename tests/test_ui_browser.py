@@ -45,7 +45,7 @@ os.environ.update(
     LLM_BASE_URL=f"http://127.0.0.1:{llm_port}/v1", LLM_API_KEY="test-key", LLM_MODEL="mock",
     AGENT_WORKSPACE=str(tmp / "workspace"), AGENT_SKILLS=str(tmp / "skills"),
     AGENT_TRACE=str(tmp / "trace.jsonl"), AGENT_CHECKPOINTS=str(tmp / "checkpoints"),
-    RUNPOD_API=f"http://127.0.0.1:{rp_port}/v1", RUNPOD_POD_ID="pod123",
+    RUNPOD_API=f"http://127.0.0.1:{rp_port}/v2", RUNPOD_POD_ID="pod123",
     RUNPOD_API_KEY="rp-key", LLM_HEALTH_URL=f"http://127.0.0.1:{rp_port}/health",
     POD_POLL_SECONDS="0.5", POD_IDLE_SECONDS="600", POD_START_TIMEOUT="30",
     APPROVAL_TIMEOUT="30", AGENT_CHAT_AUTH_CONFIG=str(tmp / "access.json"),
